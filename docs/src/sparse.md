@@ -310,6 +310,25 @@ spellings that mirror how `SparseArrays` exposes symbolic reuse — `lu!(F, A)`,
 of the matching kind and delegates to `refactor!`. QR reuse has no stdlib spelling,
 so use `refactor!` directly for it.
 
+### Updating the values in place
+
+`nonzeros(A)` is the matrix's own value storage, in compressed-column order; for a
+symmetric matrix stored as one triangle, that of the triangle, in the order of
+`nonzeros(tril(S))` (or `triu`). Update it in place and call `refactor!(F)` without
+a matrix, which refactorizes the matrix `F` holds — the last one passed to
+`refactor!`, if any.
+
+```@example sparse
+using LinearAlgebra
+import AppleAccelerate as AA
+
+A = AA.AASparseMatrix(sprandn(100, 100, 0.05) + 20I)
+F = AA.factor(A, :lu)
+nonzeros(A) .*= 2                              # new values, same pattern
+AA.refactor!(F)
+nothing # hide
+```
+
 ## Round-tripping to `SparseMatrixCSC`
 
 An `AASparseMatrix` can be materialized back to a standard Julia `SparseMatrixCSC`.
