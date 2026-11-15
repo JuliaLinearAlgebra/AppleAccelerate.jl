@@ -374,13 +374,18 @@ end
             symmetricM = sparse(sparseM + sparseM')
             # verify that the julia matrix is has the desired properties.
             @assert issymmetric(symmetricM) && !istril(symmetricM) && !istriu(symmetricM)
-            symmetric = AASparseMatrix(symmetricM)
+            # the structure is not detected: it comes from Symmetric/Hermitian or the attributes
+            @test !issymmetric(AASparseMatrix(symmetricM))
+            symmetric = AASparseMatrix(Symmetric(symmetricM, :L))
             @test issymmetric(symmetric) && !istril(symmetric) && !istriu(symmetric)
             upper_tri, lower_tri = sparse(I, N, N), sparse(I, N, N)
             upper_tri[1, 3] = 1.0
             lower_tri[3, 1] = 1.0
-            @test !issymmetric(upper_tri) && !istril(upper_tri) && istriu(upper_tri)
-            @test !issymmetric(lower_tri) && istril(lower_tri) && !istriu(lower_tri)
+            @test !istriu(AASparseMatrix(upper_tri))
+            upper = AASparseMatrix(upper_tri, AppleAccelerate.ATT_TRI_UPPER)
+            lower = AASparseMatrix(lower_tri, AppleAccelerate.ATT_TRI_LOWER)
+            @test !issymmetric(upper) && !istril(upper) && istriu(upper)
+            @test !issymmetric(lower) && istril(lower) && !istriu(lower)
         end
     end
 
@@ -695,7 +700,7 @@ end
             temp = sprand(T, N, N, 0.3)
             H = sparse(temp * adjoint(temp) + N * I)
             @test ishermitian(H) && !issymmetric(H)
-            aaH = AASparseMatrix(H)
+            aaH = AASparseMatrix(Hermitian(H, :L))
             @test ishermitian(aaH)
             @test !issymmetric(aaH)
             # factor! default for a Hermitian matrix should pick Cholesky.
@@ -832,14 +837,14 @@ end
             # Cholesky / LDLᵀ on a symmetric positive-definite matrix.
             M = sprandn(20, 20, 0.3); S = SparseMatrixCSC(M * M' + 20I)
             S2 = copy(S); S2.nzval .*= 1.1
-            fc = cholesky(AASparseMatrix(S))
+            fc = cholesky(AASparseMatrix(Symmetric(S, :L)))
             cholesky!(fc, S2)                       # CSC overload
             @test isapprox(solve(fc, b), Matrix(S2) \ b; rtol = 1e-7)
             @test_throws ArgumentError lu!(fc, S2)  # wrong kind
 
-            fl = AAFactorization(AASparseMatrix(S))
+            fl = AAFactorization(AASparseMatrix(Symmetric(S, :L)))
             factor!(fl, AppleAccelerate.SparseFactorizationLDLT)
-            ldlt!(fl, AASparseMatrix(S2))
+            ldlt!(fl, AASparseMatrix(Symmetric(S2, :L)))
             @test isapprox(solve(fl, b), Matrix(S2) \ b; rtol = 1e-7)
         end
 
@@ -865,10 +870,10 @@ end
             b = rand(T, N)
 
             @testset "Hermitian Cholesky refactor" begin
-                f = cholesky(AASparseMatrix(H1))
-                cholesky!(f, AASparseMatrix(H2))
+                f = cholesky(AASparseMatrix(Hermitian(H1, :L)))
+                cholesky!(f, AASparseMatrix(Hermitian(H2, :L)))
                 xref = solve(f, b)
-                xfresh = solve(cholesky(AASparseMatrix(H2)), b)
+                xfresh = solve(cholesky(AASparseMatrix(Hermitian(H2, :L))), b)
                 @test isapprox(xref, xfresh; rtol = rtol)
                 @test isapprox(Matrix(H2) * xref, b; rtol = 10 * rtol)
             end
@@ -902,11 +907,11 @@ end
             @testset "Hermitian LDLT refactor" begin
                 H = sparse(Tridiagonal(fill(T(1 - 0.5im), 5), fill(T(-1), 6), fill(T(1 + 0.5im), 5)))
                 @test ishermitian(H)
-                f = AAFactorization(AASparseMatrix(H))
+                f = AAFactorization(AASparseMatrix(Hermitian(H, :L)))
                 factor!(f, AppleAccelerate.SparseFactorizationLDLT)
                 c = T.(1:6)
                 for k in 1:20
-                    ldlt!(f, AASparseMatrix(isodd(k) ? 2H : H))
+                    ldlt!(f, AASparseMatrix(Hermitian(isodd(k) ? 2H : H, :L)))
                 end
                 @test isapprox(Matrix(H) * solve(f, c), c; rtol = 10 * rtol)
             end
@@ -931,6 +936,7 @@ end
             S = sparse(Symmetric(sprandn(8, 8, 0.3)))
             @test issymmetric(S)
             @test SparseMatrixCSC(AASparseMatrix(S)) == S
+            @test SparseMatrixCSC(AASparseMatrix(Symmetric(S, :L))) == S
         end
 
         @testset "Hermitian" begin
@@ -938,6 +944,7 @@ end
             H = sparse(Hermitian(B + 8I))
             @test ishermitian(H)
             @test SparseMatrixCSC(AASparseMatrix(H)) == H
+            @test SparseMatrixCSC(AASparseMatrix(Hermitian(H, :L))) == H
         end
 
         @testset "triangular $T" for T in (Float64, ComplexF64)
@@ -964,7 +971,7 @@ end
             B = sprandn(15, 15, 0.3)
             A = sparse(B * B' + 15I)  # symmetric positive definite
             b = rand(15)
-            f = cholesky(AASparseMatrix(A))
+            f = cholesky(AASparseMatrix(Symmetric(A, :L)))
             @test isapprox(solve(f, b), Matrix(A) \ b; rtol = 1e-7)
         end
 
@@ -972,7 +979,7 @@ end
             B = sprandn(12, 12, 0.3)
             A = sparse(B + B' + 12I)  # symmetric
             b = rand(12)
-            f = ldlt(AASparseMatrix(A))
+            f = ldlt(AASparseMatrix(Symmetric(A, :L)))
             @test isapprox(solve(f, b), Matrix(A) \ b; rtol = 1e-7)
         end
 
@@ -1357,7 +1364,7 @@ end
             rtol = T == ComplexF32 ? 1e-3 : 1e-8
             n = 24
             Acsc = hpd(T, n)
-            Aaa = AASparseMatrix(Acsc)
+            Aaa = AASparseMatrix(Hermitian(Acsc, :L))
             @test ishermitian(Aaa)
             b = randn(T, n)
             xref = Matrix(Acsc) \ b
@@ -1544,7 +1551,7 @@ end
             Rm = SparseMatrixCSC{T,Ti}(Arect); br = rand(T, n + 15)
             @test solve(AA.factor(Rm), br) ≈ Matrix(Rm) \ br rtol = 10tol
             # an already-wrapped matrix works too
-            @test solve(AA.factor(AASparseMatrix(S), :cholesky), b) ≈ Matrix(S) \ b rtol = tol
+            @test solve(AA.factor(AASparseMatrix(Symmetric(S, :L)), :cholesky), b) ≈ Matrix(S) \ b rtol = tol
         end
 
         @testset "factor guards" begin
@@ -2168,8 +2175,9 @@ end
         AA = AppleAccelerate
         A = sprand(MersenneTwister(7), 30, 30, 0.1) + 10I
         S = A + A'
-        for (M, kind) in ((A, :lu), (S, :ldlt), (S, :cholesky), (A, :qr))
-            f = AA.factor(AASparseMatrix(M), kind)
+        for (M, kind) in ((AASparseMatrix(A), :lu), (AASparseMatrix(Symmetric(S, :L)), :ldlt),
+                          (AASparseMatrix(Symmetric(S, :L)), :cholesky), (AASparseMatrix(A), :qr))
+            f = AA.factor(M, kind)
             b, B = rand(30), rand(30, 2)
             ws = Vector{UInt8}(undef, AA.solve_workspace_size(f, 2))
             ldiv!(f, b); ldiv!(f, B); solve!(f, b, ws); solve!(f, B, ws)
@@ -2206,6 +2214,28 @@ end
         # the other triangle of the parent is ignored, as in Symmetric
         J = copy(K); J[1, n] = 99
         @test SparseMatrixCSC(AASparseMatrix(Symmetric(J, :L))) == K
+        # AASparseMatrix(::SparseMatrixCSC) stores the matrix as it is
+        A = AASparseMatrix(K)
+        @test !issymmetric(A) && A._nzval == nonzeros(K)
+        # the SparseMatrixCSC conveniences store it as one triangle for Cholesky and LDLᵀ
+        f = AA.factor(K, :ldlt)
+        @test issymmetric(f.matrixObj) && f.matrixObj._nzval == nonzeros(tril(K))
+        @test AA.inertia(f) == half
+        @test issymmetric(AA.factor(K + 2n * I).matrixObj)          # :auto: Cholesky
+        @test issymmetric(AAFactorization(K).matrixObj)
+        @test Matrix(K) * AA.solve(K, b; kind = :ldlt) ≈ b rtol = tol
+        # and as it is for LU and QR
+        f = AA.factor(K, :lu)
+        @test !issymmetric(f.matrixObj)
+        @test Matrix(K) * AA.solve(f, b) ≈ b rtol = tol
+        @test Matrix(K) * AA.solve(K, b; kind = :lu) ≈ b rtol = tol
+        @test Matrix(K) * AA.solve(AA.factor(K, :qr), b) ≈ b rtol = tol
+        # refactor! with a SparseMatrixCSC stores it as the factored matrix is stored
+        for (f, K2) in ((AA.factor(K, :ldlt), 2K), (AA.factor(AASparseMatrix(Symmetric(K, :U)), :ldlt), 2K),
+                        (AA.factor(K, :lu), 2K))
+            refactor!(f, K2)
+            @test Matrix(K2) * AA.solve(f, b) ≈ b rtol = tol
+        end
     end
 
     something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"15.5" &&
@@ -2221,6 +2251,8 @@ end
         f = AA.factor(A)                                     # :auto: Hermitian, so Cholesky
         @test Matrix(H) * AA.solve(f, b) ≈ b rtol = tol
         @test AA.inertia(AA.factor(A, :ldlt)) == (positive = n, zero = 0, negative = 0)
+        @test ishermitian(AA.factor(H).matrixObj)            # stored as one triangle
+        @test Matrix(H) * AA.solve(H, b) ≈ b rtol = tol
         # as in Hermitian, the imaginary part of the stored diagonal is ignored
         G = copy(H); for i in 1:n; G[i, i] += 0.5im; end
         A = AASparseMatrix(Hermitian(G, :L))
@@ -2243,5 +2275,13 @@ end
         @test f._factorization.symbolicFactorization.type in (AA.SparseFactorizationLDLT, AA.SparseFactorizationLDLTTPP)
         @test Matrix(C) * AA.solve(f, b) ≈ b rtol = tol
         @test Matrix(C) * AA.solve(AA.factor(A, :ldlt), b) ≈ b rtol = tol
+        # through the SparseMatrixCSC conveniences: LU on the full storage for :auto,
+        # one triangle for LDLᵀ
+        f = AA.factor(C)
+        @test !issymmetric(f.matrixObj)
+        @test Matrix(C) * AA.solve(f, b) ≈ b rtol = tol
+        f = AA.factor(C, :ldlt)
+        @test issymmetric(f.matrixObj)
+        @test Matrix(C) * AA.solve(f, b) ≈ b rtol = tol
     end
 end
