@@ -852,36 +852,20 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
                 @test isapprox(xref, xfresh; rtol = rtol)
                 @test isapprox(Matrix(A2) * xref, b; rtol = 10 * rtol)
             end
-        end
 
-        # Hermitian LDLT refactor must route through the dedicated Hermitian
-        # kernel (the Symmetric_Complex kernel rejects Hermitian factorizations).
-        # This is verified in a *fresh subprocess*: Apple's libSparse has a
-        # process-global defect where any prior complex-Hermitian factorization
-        # (e.g. the Hermitian Cholesky factorize exercised earlier in this suite)
-        # poisons a later complex-Hermitian LDLT refactor, crashing inside
-        # libSparse's own `_SparseGetWorkspaceRequired`. Isolating it in its own
-        # process avoids that libSparse bug while still covering our routing fix.
-        something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"15.5" &&
-        @testset "Hermitian LDLT refactor (isolated subprocess)" begin
-            code = """
-            using AppleAccelerate, LinearAlgebra, SparseArrays
-            import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, solve
-            T = ComplexF64; N = 12
-            B1 = sprandn(T, N, N, 0.3)
-            H1 = sparse(Hermitian(B1 + B1' + N*I))
-            H2 = copy(H1); H2.nzval .*= T(1.3)
-            b = rand(T, N)
-            f = AAFactorization(AASparseMatrix(H1))
-            factor!(f, AppleAccelerate.SparseFactorizationLDLT)
-            ldlt!(f, AASparseMatrix(H2))                 # Hermitian LDLT refactor
-            xref = solve(f, b)
-            ok = isapprox(Matrix(H2) * xref, b; rtol = 1e-6)
-            exit(ok ? 0 : 1)
-            """
-            proj = Base.active_project()
-            p = run(ignorestatus(`$(Base.julia_cmd()) --project=$(proj) -e $code`))
-            @test p.exitcode == 0
+            # Complex refactors need twice the real workspace; with the real
+            # size, this indefinite LDLT refactor crashed in libSparse (#233).
+            @testset "Hermitian LDLT refactor" begin
+                H = sparse(Tridiagonal(fill(T(1 - 0.5im), 5), fill(T(-1), 6), fill(T(1 + 0.5im), 5)))
+                @test ishermitian(H)
+                f = AAFactorization(AASparseMatrix(H))
+                factor!(f, AppleAccelerate.SparseFactorizationLDLT)
+                c = T.(1:6)
+                for k in 1:20
+                    ldlt!(f, AASparseMatrix(isodd(k) ? 2H : H))
+                end
+                @test isapprox(Matrix(H) * solve(f, c), c; rtol = 10 * rtol)
+            end
         end
     end
 

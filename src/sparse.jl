@@ -1215,11 +1215,16 @@ function _refactor_family(t::SparseFactorization_t)
     end
 end
 
-# Per-type workspace size of the symbolic factorization.
-_refactor_workspace_size(s::SparseOpaqueSymbolicFactorization, ::Type{<:Union{Cfloat,ComplexF32}}) =
+# Per-type workspace size for `SparseRefactor`. Solve.h asks for twice the
+# symbolic factorization's size on the complex overloads (#233).
+_refactor_workspace_size(s::SparseOpaqueSymbolicFactorization, ::Type{Cfloat}) =
     Int(s.workspaceSize_Float)
-_refactor_workspace_size(s::SparseOpaqueSymbolicFactorization, ::Type{<:Union{Cdouble,ComplexF64}}) =
+_refactor_workspace_size(s::SparseOpaqueSymbolicFactorization, ::Type{Cdouble}) =
     Int(s.workspaceSize_Double)
+_refactor_workspace_size(s::SparseOpaqueSymbolicFactorization, ::Type{ComplexF32}) =
+    2 * Int(s.workspaceSize_Float)
+_refactor_workspace_size(s::SparseOpaqueSymbolicFactorization, ::Type{ComplexF64}) =
+    2 * Int(s.workspaceSize_Double)
 
 # Low-level refactor: recompute the numeric factorization of `fact` in place
 # using the values of `matrix`. `matrix` must share the sparsity pattern of the
@@ -1882,11 +1887,14 @@ Number of bytes of scratch a workspace buffer must hold for a
 factorization must already be computed (call [`factor!`](@ref) first). Use to
 size the `workspace` argument of the preallocated-workspace `solve!`.
 """
-function solve_workspace_size(f::AAFactorization, nrhs::Integer = 1)
+function solve_workspace_size(f::AAFactorization{T}, nrhs::Integer = 1) where {T}
     fac = f._factorization
     fac.status == SparseStatusOk || throw(ArgumentError(
         "solve_workspace_size requires a computed factorization; call factor! first"))
-    return Int(fac.solveWorkspaceRequiredStatic) + Int(nrhs) * Int(fac.solveWorkspaceRequiredPerRHS)
+    # Solve.h asks for twice the per-right-hand-side workspace on most complex
+    # overloads; use it for all of them, since a larger buffer is always safe.
+    perrhs = (T <: Complex ? 2 : 1) * Int(fac.solveWorkspaceRequiredPerRHS)
+    return Int(fac.solveWorkspaceRequiredStatic) + Int(nrhs) * perrhs
 end
 
 """
