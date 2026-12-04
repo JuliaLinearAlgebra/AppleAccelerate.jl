@@ -1258,6 +1258,18 @@ function _refactor_family(t::SparseFactorization_t)
     end
 end
 
+# libSparse's LU and CholeskyAtA factorizations do not read a symmetric (Hermitian)
+# matrix stored as one triangle: they factor the stored triangle only, and give wrong
+# solutions. Such storage comes only from `Symmetric`/`Hermitian` or the attributes.
+function _check_storage(kind::SparseFactorization_t, A::AASparseMatrix)
+    (_refactor_family(kind) == :LU || kind == SparseFactorizationCholeskyAtA) || return
+    (issymmetric(A) || ishermitian(A)) && throw(ArgumentError(
+        "$kind does not support a symmetric or Hermitian matrix stored as one triangle; " *
+        "use a Cholesky, LDLᵀ or QR factorization, or store both triangles, e.g. " *
+        "AASparseMatrix(S) instead of AASparseMatrix(Symmetric(S))"))
+    return
+end
+
 # Per-type workspace size for `SparseRefactor`. Solve.h asks for twice the
 # symbolic factorization's size on the complex overloads (#233).
 _refactor_workspace_size(s::SparseOpaqueSymbolicFactorization, ::Type{Cfloat}) =
@@ -1343,6 +1355,7 @@ function factor!(aa_fact::AAFactorization{T},
                    (nrow == ncol && lu_ok)        ? SparseFactorizationLU :
                                                     SparseFactorizationQR
         end
+        _check_storage(kind, aa_fact.matrixObj)
         # matrixObj.matrix holds raw pointers into the CSC buffers; keep the
         # owning wrapper alive across the factorization call.
         fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact.matrixObj.matrix)
@@ -1476,6 +1489,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T}) where T<:v
     status == SparseStatusOk || throw(ArgumentError(
         "refactor! requires an already-computed factorization; call factor! or " *
         "solve first (current status: $status)"))
+    _check_storage(aa_fact._factorization.symbolicFactorization.type, A)
     old = aa_fact.matrixObj
     size(old) == size(A) || throw(DimensionMismatch(
         "refactor! requires matching dimensions: factored matrix is $(size(old)), " *

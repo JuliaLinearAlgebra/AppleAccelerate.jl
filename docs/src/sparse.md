@@ -96,8 +96,10 @@ nothing # hide
 ```
 
 !!! note
-    libSparse's LU does not read one-triangle symmetric storage correctly, so use
-    Cholesky or LDLᵀ for such matrices; `factor(A)` picks one of them.
+    libSparse's LU and `CholeskyAtA` factorizations do not read one-triangle symmetric
+    storage correctly, so they throw an `ArgumentError` for it: use Cholesky, LDLᵀ or
+    QR for such matrices (`factor(A)` picks Cholesky or LDLᵀ), or wrap the matrix
+    without `Symmetric` to store both triangles.
 
 !!! compat "AppleAccelerate 0.9"
     Until 0.9, `AASparseMatrix(::SparseMatrixCSC)` tested the matrix and stored a
