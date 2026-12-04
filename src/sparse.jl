@@ -349,7 +349,7 @@ macro generateDemangled(jlName, cName, param, retType, jlArgTypes...)
                           Expr(:tuple, esc(cName), LIBSPARSE),
                           retTypeWParam,
                           Expr(:tuple, cArgTypesWParams...),
-                          cArgNames...)
+                          map(esc, cArgNames)...)
     return Expr(Symbol("="), jlCall, cCallExpr)
 end
 
