@@ -1611,6 +1611,13 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         # other element types are converted
         @test SparseMatrixCSC(AASparseMatrix(Symmetric(SparseMatrixCSC{Int,Int64}(round.(Int, 4 * K)), :L))) ==
               round.(Int, 4 * K)
+        # factor takes the wrappers too, stored as one triangle without testing the values
+        f = AA.factor(Symmetric(K, :U), :ldlt)
+        @test issymmetric(f.matrixObj) && f.matrixObj._nzval == nonzeros(triu(K))
+        @test AA.inertia(f) == half
+        @test issymmetric(AA.factor(Hermitian(K + 2n * I, :L)).matrixObj)   # :auto: Cholesky
+        @test Matrix(K) * AA.solve(AA.factor(Symmetric(tril(K), :L), :ldlt), b) ≈ b rtol = tol
+        @test_throws ArgumentError AA.factor(Symmetric(K, :L), AA.SparseFactorizationCholeskyAtA)
         # the other triangle of the parent is ignored, as in Symmetric
         J = copy(K); J[1, n] = 99
         @test SparseMatrixCSC(AASparseMatrix(Symmetric(J, :L))) == K
