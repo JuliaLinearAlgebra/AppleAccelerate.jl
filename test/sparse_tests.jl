@@ -1630,6 +1630,28 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test Matrix(K) * AA.solve(f, b) ≈ b rtol = tol
         @test Matrix(K) * AA.solve(K, b; kind = :lu) ≈ b rtol = tol
         @test Matrix(K) * AA.solve(AA.factor(K, :qr), b) ≈ b rtol = tol
+        # LU and CholeskyAtA do not read one-triangle storage: they throw, through every
+        # way of building the storage and every entry point; QR reads it
+        stored_sym = (AASparseMatrix(Symmetric(K, :L)),
+                      AASparseMatrix(tril(K), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE))
+        for A in stored_sym
+            if something(AA.get_macos_version(), v"0.0.0") >= v"15.5"
+                @test_throws ArgumentError AA.factor(A, :lu)
+                @test_throws ArgumentError lu(A)
+                @test_throws ArgumentError AA.factor(A, AA.SparseFactorizationLUSPP)
+            end
+            @test_throws ArgumentError AA.factor(A, AA.SparseFactorizationCholeskyAtA)
+            g = AAFactorization(A)
+            @test_throws ArgumentError factor!(g, AA.SparseFactorizationCholeskyAtA)
+            @test Matrix(K) * AA.solve(AA.factor(A, :qr), b) ≈ b rtol = tol
+        end
+        # refactor! of an LU with a one-triangle matrix (same count only when diagonal)
+        if something(AA.get_macos_version(), v"0.0.0") >= v"15.5"
+            D = SparseMatrixCSC{T,Int64}(spdiagm(0 => T.(1:n)))
+            f = AA.factor(D, :lu)
+            @test_throws ArgumentError refactor!(f, AASparseMatrix(Symmetric(D, :L)))
+            @test Matrix(D) * AA.solve(f, b) ≈ b rtol = tol            # left as it was
+        end
         # refactor! with a SparseMatrixCSC stores it as the factored matrix is stored
         for (f, K2) in ((AA.factor(K, :ldlt), 2K), (AA.factor(AASparseMatrix(Symmetric(K, :U)), :ldlt), 2K),
                         (AA.factor(K, :lu), 2K))
@@ -1652,6 +1674,7 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test Matrix(H) * AA.solve(f, b) ≈ b rtol = tol
         @test AA.inertia(AA.factor(A, :ldlt)) == (positive = n, zero = 0, negative = 0)
         @test ishermitian(AA.factor(H).matrixObj)            # stored as one triangle
+        @test_throws ArgumentError AA.factor(A, :lu)         # LU does not read it
         @test Matrix(H) * AA.solve(H, b) ≈ b rtol = tol
         # as in Hermitian, the imaginary part of the stored diagonal is ignored
         G = copy(H); for i in 1:n; G[i, i] += 0.5im; end
@@ -1671,6 +1694,7 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         tol = real(T) == Float32 ? 1e-3 : 1e-8
         A = AASparseMatrix(Symmetric(C, :L))
         @test SparseMatrixCSC(A) == C
+        @test_throws ArgumentError AA.factor(A, :lu)
         f = AA.factor(A)                                     # :auto: LDLᵀ, not LU
         @test f._factorization.symbolicFactorization.type in (AA.SparseFactorizationLDLT, AA.SparseFactorizationLDLTTPP)
         @test Matrix(C) * AA.solve(f, b) ≈ b rtol = tol
