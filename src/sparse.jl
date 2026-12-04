@@ -1594,9 +1594,9 @@ symbolic factorization and cannot change, nor can `SparseScalingHungarianScaling
 be used, or changed from: a factorization that uses it can only be refactorized with
 its options unchanged. libSparse's in-place refactorization keeps the options of the
 original factorization, so when the numeric options differ from those of the current
-factorization, `refactor!` instead computes a new numeric factorization from the
-existing symbolic one (which also reuses the ordering and analysis, but allocates new
-factor storage).
+factorization, or when that factorization failed (see `check` below), `refactor!`
+instead computes a new numeric factorization from the existing symbolic one (which
+also reuses the ordering and analysis, but allocates new factor storage).
 
 `f` must already hold a completed factorization (call [`factor!`](@ref) or
 [`solve`](@ref) at least once first); otherwise an `ArgumentError` is thrown. The

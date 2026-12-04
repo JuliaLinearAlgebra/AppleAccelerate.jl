@@ -301,8 +301,8 @@ the same way (both triangles, or the same triangle).
 Pass numeric options to change them, e.g. `refactor!(F, P2; pivot_tolerance = 0.5)`
 to pivot more conservatively after an inaccurate solve. libSparse's in-place
 refactorization always keeps the options of the original factorization, so with new
-options `refactor!` computes a new numeric factorization from the existing symbolic
-one instead.
+options, or after a failed factorization, `refactor!` computes a new numeric
+factorization from the existing symbolic one instead.
 
 For LU/Cholesky/LDLᵀ factorizations you can equivalently use the `LinearAlgebra`-style
 spellings that mirror how `SparseArrays` exposes symbolic reuse — `lu!(F, A)`,
