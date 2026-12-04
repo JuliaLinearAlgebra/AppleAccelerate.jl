@@ -28,7 +28,9 @@ AppleAccelerate.inertia(g)                          # pivot signs of the LDLᵀ
 `factor(S)` picks Cholesky for a Hermitian matrix, LU for a square one (macOS
 15.5+) and QR otherwise. Like `factorize`, `factor` and `solve` test a
 `SparseMatrixCSC` for symmetry, and for Cholesky and LDLᵀ store a symmetric
-(Hermitian) one as its lower triangle. Element types other than `Float32`/`Float64`/`ComplexF32`/
+(Hermitian) one as its lower triangle. `factor` also takes a `Symmetric` or
+`Hermitian` wrapper, e.g. `factor(Symmetric(L, :L), :ldlt)` for the lower triangle
+`L` of a symmetric matrix, stored as that triangle without testing the values. Element types other than `Float32`/`Float64`/`ComplexF32`/
 `ComplexF64` are converted to `Float64`/`ComplexF64`, and `solve` promotes the
 matrix and right-hand side to a common type.
 
