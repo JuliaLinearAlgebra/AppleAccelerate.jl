@@ -1669,6 +1669,28 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         q = AA.factor(P, :qr)
         AA.refactor!(q, P; scaling = AA.SparseScalingEquilibriationInf)
         @test Matrix(P) * AA.solve(q, b) ≈ b rtol = tol
+
+        # refactor! and the LinearAlgebra spellings take any index and element type
+        P32 = SparseMatrixCSC{T,Int32}(2P)
+        AA.refactor!(c, P32)
+        @test 2 * Matrix(P) * AA.solve(c, b) ≈ b rtol = tol
+        cholesky!(c, SparseMatrixCSC{Int,Int32}(round.(Int, 4P)); zero_tolerance = 1e-12)
+        @test 4 * Matrix(P) * AA.solve(c, b) ≈ b rtol = tol
+        U = P + sparse([1], [n], [T(0.5)], n, n)               # unsymmetric, for LU
+        l = AA.factor(U, :lu)
+        lu!(l, SparseMatrixCSC{T,Int32}(2U))
+        @test 2 * Matrix(U) * AA.solve(l, b) ≈ b rtol = tol
+
+        # Hungarian scaling and ordering (macOS 26+, LU only) is applied only by a full
+        # factorization: a factorization that uses it refactorizes with its options unchanged
+        if something(AA.get_macos_version(), v"0.0.0") >= v"26"
+            G = SparseMatrixCSC{T,Int64}(K + sparse([1], [n], [0.5], n, n))
+            h = AA.factor(G, :lu; scaling = AA.SparseScalingHungarianScalingAndOrdering)
+            AA.refactor!(h, 2G)
+            @test 2 * Matrix(G) * AA.solve(h, b) ≈ b rtol = tol
+            @test_throws ArgumentError AA.refactor!(h, G; pivot_tolerance = 0.3)
+            @test 2 * Matrix(G) * AA.solve(h, b) ≈ b rtol = tol    # left as it was
+        end
     end
 
     something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"15.5" &&

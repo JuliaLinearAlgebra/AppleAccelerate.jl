@@ -1494,10 +1494,12 @@ The numeric options `scaling`, `pivot_tolerance` and `zero_tolerance` (see
 [`factor!`](@ref)) can be changed for this and later refactorizations, e.g. to
 raise the pivot threshold after an inaccurate solve; the ordering is part of the
 symbolic factorization and cannot change, nor can `SparseScalingHungarianScalingAndOrdering`
-be used. libSparse's in-place refactorization keeps the options of the original
-factorization, so when the numeric options differ from those it recorded,
-`refactor!` instead computes a new numeric factorization from the existing symbolic
-one (which also reuses the ordering and analysis, but allocates new factor storage).
+be used, or changed from: a factorization that uses it can only be refactorized with
+its options unchanged. libSparse's in-place refactorization keeps the options of the
+original factorization, so when the numeric options differ from those of the current
+factorization, `refactor!` instead computes a new numeric factorization from the
+existing symbolic one (which also reuses the ordering and analysis, but allocates new
+factor storage).
 
 `f` must already hold a completed factorization (call [`factor!`](@ref) or
 [`solve`](@ref) at least once first); otherwise an `ArgumentError` is thrown.
@@ -1554,6 +1556,12 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         new_fact = factref[]
         _libsparse_throw(new_fact.status, "refactor")
     else
+        # libSparse applies this scaling only in a combined symbolic and numeric
+        # factorization, and reports an error otherwise
+        stored.scalingMethod == SparseScalingHungarianScalingAndOrdering && throw(ArgumentError(
+            "a factorization that uses SparseScalingHungarianScalingAndOrdering can only " *
+            "be refactorized with its options unchanged; build a new factorization with " *
+            "factor to change them"))
         old_fact = aa_fact._factorization
         new_fact = GC.@preserve A SparseFactor(old_fact.symbolicFactorization, A.matrix,
                                                new_options)
@@ -1572,8 +1580,9 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     return aa_fact
 end
 
-refactor!(aa_fact::AAFactorization{T}, A::SparseMatrixCSC{T, Int64}; options...) where T<:vTypes =
-    refactor!(aa_fact, AASparseMatrix(A); options...)
+# any index type, and any element type, converted to that of the factorization
+refactor!(aa_fact::AAFactorization{T}, A::SparseMatrixCSC; options...) where T<:vTypes =
+    refactor!(aa_fact, AASparseMatrix(eltype(A) === T ? A : SparseMatrixCSC{T}(A)); options...)
 
 # LinearAlgebra-style spellings of `refactor!`, matching how SparseArrays exposes
 # symbolic-factorization reuse (`lu!(F, A)` for UMFPACK, `cholesky!(F, A)` /
@@ -1600,7 +1609,7 @@ end
 for (fn, pred) in ((:lu!, :_is_lu_kind),
                    (:cholesky!, :_is_cholesky_kind),
                    (:ldlt!, :_is_ldlt_kind))
-    for AT in (:(AASparseMatrix{T}), :(SparseMatrixCSC{T, Int64}))
+    for AT in (:(AASparseMatrix{T}), :SparseMatrixCSC)
         @eval LinearAlgebra.$fn(aa_fact::AAFactorization{T}, A::$AT; kwargs...) where T<:vTypes =
             (_assert_refactor_kind(aa_fact, $pred, $(string(fn))); refactor!(aa_fact, A; kwargs...))
     end
