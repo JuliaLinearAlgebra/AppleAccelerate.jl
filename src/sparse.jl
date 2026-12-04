@@ -2336,7 +2336,8 @@ and any numeric element type (values other than `Float32`/`Float64`/`ComplexF32`
 tests a `SparseMatrixCSC` for symmetry: for Cholesky, LDLᵀ and `:auto`, it stores a
 Hermitian (or real symmetric) matrix as its lower triangle, as
 `AASparseMatrix(Hermitian(S, :L))` does. An `AASparseMatrix` is factored as it is
-stored.
+stored, and so is a `Symmetric` or `Hermitian` wrapper of a `SparseMatrixCSC`: as one
+triangle, without testing the values (see [`AASparseMatrix`](@ref)).
 
 `kind` is `:auto` (Cholesky if Hermitian, else LU if square on macOS 15.5+, else
 QR), `:cholesky`, `:ldlt`, `:lu` (macOS 15.5+), `:qr`, or any
@@ -2357,6 +2358,8 @@ function factor(A::SparseMatrixCSC, kind::Union{Symbol,SparseFactorization_t} = 
     S = eltype(A) === T ? A : SparseMatrixCSC{T}(A)
     return factor(_detect_structure(S, _factor_kind(kind)), kind)
 end
+factor(A::Union{Symmetric{<:Number, <:SparseMatrixCSC}, Hermitian{<:Number, <:SparseMatrixCSC}},
+       kind::Union{Symbol,SparseFactorization_t} = :auto) = factor(AASparseMatrix(A), kind)
 
 # ============================================================
 # In-place multiply (`mul!`) on AASparseMatrix
