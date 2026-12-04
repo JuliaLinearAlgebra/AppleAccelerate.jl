@@ -1328,6 +1328,18 @@ function _refactor_family(t::SparseFactorization_t)
     end
 end
 
+# libSparse's LU and CholeskyAtA factorizations do not read a symmetric (Hermitian)
+# matrix stored as one triangle: they factor the stored triangle only, and give wrong
+# solutions. Such storage comes only from `Symmetric`/`Hermitian` or the attributes.
+function _check_storage(kind::SparseFactorization_t, A::AASparseMatrix)
+    (_refactor_family(kind) == :LU || kind == SparseFactorizationCholeskyAtA) || return
+    (issymmetric(A) || ishermitian(A)) && throw(ArgumentError(
+        "$kind does not support a symmetric or Hermitian matrix stored as one triangle; " *
+        "use a Cholesky, LDLᵀ or QR factorization, or store both triangles, e.g. " *
+        "AASparseMatrix(S) instead of AASparseMatrix(Symmetric(S))"))
+    return
+end
+
 # Per-type workspace size for `SparseRefactor`. Solve.h asks for twice the
 # symbolic factorization's size on the complex overloads (#233).
 _refactor_workspace_size(s::SparseOpaqueSymbolicFactorization, ::Type{Cfloat}) =
@@ -1589,6 +1601,7 @@ function factor!(aa_fact::AAFactorization{T},
         # a symmetric factorization of a rectangular matrix: DimensionMismatch, as
         # LinearAlgebra's cholesky and ldlt throw (libSparse reports a parameter error)
         kind in _SYMMETRIC_KINDS && LinearAlgebra.checksquare(aa_fact.matrixObj)
+        _check_storage(kind, aa_fact.matrixObj)
         _check_scaling(kind, aa_fact.matrixObj, nfopts.scalingMethod)
         _check_view(kind, aa_fact.matrixObj)
         _check_order(kind, sfopts.orderMethod)
@@ -1863,6 +1876,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     _has_numeric(aa_fact._factorization) || throw(ArgumentError(
         "the failed factorization ($status) has no symbolic factorization to reuse " *
         "(the matrix is structurally singular); build a new factorization with factor"))
+    _check_storage(aa_fact._factorization.symbolicFactorization.type, A)
     old = aa_fact.matrixObj
     size(old) == size(A) || throw(DimensionMismatch(
         "refactor! requires matching dimensions: factored matrix is $(size(old)), " *
