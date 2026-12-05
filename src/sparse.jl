@@ -989,6 +989,18 @@ function AASparseMatrix(sparseM::SparseMatrixCSC{Tv, Ti},
 end
 
 """
+    nonzeros(A::AASparseMatrix) -> Vector
+
+The stored values of `A`, in compressed-column order. For a symmetric or Hermitian
+matrix stored as one triangle, they are those of that triangle, in the order of
+`nonzeros(tril(S))` (or `triu`) for the logical matrix `S`. The vector is `A`'s own storage,
+shared with `transpose(A)` and `adjoint(A)` (whose values are not conjugated):
+writing to it changes `A`, which [`refactor!`](@ref)`(f)` then refactorizes in
+place, without rebuilding the matrix. The sparsity pattern cannot change.
+"""
+SparseArrays.nonzeros(A::AASparseMatrix) = A._nzval
+
+"""
     AASparseMatrix(I, J, V, m, n, attributes = ATT_ORDINARY)
 
 Build an `m`×`n` `AASparseMatrix` from coordinate (COO) triplets: `V[k]` is the
@@ -1209,12 +1221,14 @@ mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
     # Options of the last factor! / refactor! (see `_numeric_options_with`).
     _symbolic_options::SparseSymbolicFactorOptions
     _numeric_options::SparseNumericFactorOptions
+    # scratch of the in-place refactor!, kept so that repeated calls do not allocate
+    const _workspace::Vector{UInt8}
 end
 
 # returns an AAFactorization containing A and a dummy "yet-to-be-factored" factorization.
 function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
     obj = AAFactorization(A, SparseOpaqueFactorization(T),
-                          SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T))
+                          SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T), UInt8[])
     return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
         _release(aa_fact._factorization)
@@ -1279,13 +1293,12 @@ for (T, suff, kind) in _REFACTOR_KINDS
     @eval function _sparse_refactor!(fact::Base.RefValue{SparseOpaqueFactorization{$T}},
                                      matrix::SparseMatrix{$T},
                                      nfopts::Base.RefValue{SparseNumericFactorOptions},
-                                     ::Val{$(QuoteNode(kind))})
+                                     ::Val{$(QuoteNode(kind))},
+                                     workspace::Vector{UInt8})
         symb = fact[].symbolicFactorization
-        wsize = _refactor_workspace_size(symb, $T)
-        # Transient scratch for the refactor call (libSparse does not retain it).
-        # A GC-managed buffer rooted across the ccall via `GC.@preserve`; Julia
-        # array data is 16-byte aligned, matching the solver's expectation.
-        workspace = Vector{UInt8}(undef, wsize)
+        # Scratch for the refactor call (libSparse does not retain it), reused across
+        # calls. Julia array data is 16-byte aligned, matching the solver's expectation.
+        resize!(workspace, _refactor_workspace_size(symb, $T))
         # `_SparseRefactor*` takes the matrix BY POINTER (`SparseMatrix_Double *`),
         # unlike the C++ `SparseFactor` entry point which takes it by value. A
         # hand-typed by-value signature here once crashed libSparse with SIGILL on
@@ -1628,12 +1641,18 @@ end
 """
     refactor!(f::AAFactorization, A::AASparseMatrix; options...)
     refactor!(f::AAFactorization, A::SparseMatrixCSC; options...)
+    refactor!(f::AAFactorization; options...)
 
 Recompute the numeric factorization stored in `f` using the values of `A`,
 **reusing the existing symbolic factorization** (the fill-reducing ordering and
 sparsity analysis). `A` must have the **same sparsity pattern** and be stored the same way (both
 triangles, or the same one triangle of a symmetric or Hermitian matrix) as the
 matrix `f` was originally factored from; only its numeric values may differ.
+
+Without `A`, `f` is refactorized from the current values of the matrix it holds:
+the `AASparseMatrix` it was built from, or the last one passed to `refactor!` (a
+`SparseMatrixCSC` is copied into a new one, which `f` holds). Its values can be
+updated in place through `nonzeros`, without building a new matrix.
 
 This is substantially cheaper than building a fresh [`AAFactorization`](@ref)
 whenever a matrix changes values but not structure — the common case in Newton
@@ -1724,7 +1743,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         nfopts = Ref(new_options)
         factref = Ref(aa_fact._factorization)
         GC.@preserve A begin
-            _sparse_refactor!(factref, A.matrix, nfopts, Val(family))
+            _sparse_refactor!(factref, A.matrix, nfopts, Val(family), aa_fact._workspace)
         end
         new_fact = factref[]
         message = _take_reported_error()
@@ -1767,6 +1786,8 @@ function refactor!(aa_fact::AAFactorization{T}, A::SparseMatrixCSC; options...) 
     B = AASparseMatrix(eltype(A) === T ? A : SparseMatrixCSC{T}(A))::AASparseMatrix{T}
     return refactor!(aa_fact, _with_view(B, _view(aa_fact.matrixObj)); options...)
 end
+
+refactor!(aa_fact::AAFactorization; options...) = refactor!(aa_fact, aa_fact.matrixObj; options...)
 
 # LinearAlgebra-style spellings of `refactor!`, matching how SparseArrays exposes
 # symbolic-factorization reuse (`lu!(F, A)` for UMFPACK, `cholesky!(F, A)` /
