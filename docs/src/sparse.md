@@ -449,6 +449,7 @@ AppleAccelerate.factor!
 AppleAccelerate.solve
 AppleAccelerate.solve!
 AppleAccelerate.refactor!
+AppleAccelerate.LinearAlgebra.issuccess(::AppleAccelerate.AAFactorization)
 AppleAccelerate.AAPreconditioner
 AppleAccelerate.solve_workspace_size
 AppleAccelerate.subfactor
