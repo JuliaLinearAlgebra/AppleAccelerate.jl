@@ -183,8 +183,9 @@ SparseNumericFactorOptions(T::Type) = SparseNumericFactorOptions(
     eps(real(T))*1e-4
 )
 
-# Note: to use system defaults, values of malloc/free should be
-# nil, which is *not the same* as C_NULL.
+# malloc and free must be valid function pointers: libSparse's inline glue calls them
+# without a null check. The defaults are the system's, as in Apple's
+# `_SparseDefaultSymbolicFactorOptions` (see `SparseSymbolicFactorOptions()`).
 struct SparseSymbolicFactorOptions
     control::SparseControl_t
     orderMethod::SparseOrder_t
