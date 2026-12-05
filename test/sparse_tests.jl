@@ -1950,6 +1950,9 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         nonzeros(A) .*= 2
         AA.refactor!(f)
         @test 2 * Matrix(U) * AA.solve(f, b) ≈ b rtol = tol
+        # the scratch of the in-place refactorization is kept, not allocated each time
+        AA.refactor!(f)
+        @test (@allocated AA.refactor!(f)) < 1024
     end
 
     something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"15.5" &&

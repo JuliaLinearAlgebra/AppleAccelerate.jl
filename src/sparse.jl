@@ -1221,12 +1221,14 @@ mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
     # Options of the last factor! / refactor! (see `_numeric_options_with`).
     _symbolic_options::SparseSymbolicFactorOptions
     _numeric_options::SparseNumericFactorOptions
+    # scratch of the in-place refactor!, kept so that repeated calls do not allocate
+    const _workspace::Vector{UInt8}
 end
 
 # returns an AAFactorization containing A and a dummy "yet-to-be-factored" factorization.
 function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
     obj = AAFactorization(A, SparseOpaqueFactorization(T),
-                          SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T))
+                          SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T), UInt8[])
     return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
         _release(aa_fact._factorization)
@@ -1291,13 +1293,12 @@ for (T, suff, kind) in _REFACTOR_KINDS
     @eval function _sparse_refactor!(fact::Base.RefValue{SparseOpaqueFactorization{$T}},
                                      matrix::SparseMatrix{$T},
                                      nfopts::Base.RefValue{SparseNumericFactorOptions},
-                                     ::Val{$(QuoteNode(kind))})
+                                     ::Val{$(QuoteNode(kind))},
+                                     workspace::Vector{UInt8})
         symb = fact[].symbolicFactorization
-        wsize = _refactor_workspace_size(symb, $T)
-        # Transient scratch for the refactor call (libSparse does not retain it).
-        # A GC-managed buffer rooted across the ccall via `GC.@preserve`; Julia
-        # array data is 16-byte aligned, matching the solver's expectation.
-        workspace = Vector{UInt8}(undef, wsize)
+        # Scratch for the refactor call (libSparse does not retain it), reused across
+        # calls. Julia array data is 16-byte aligned, matching the solver's expectation.
+        resize!(workspace, _refactor_workspace_size(symb, $T))
         # `_SparseRefactor*` takes the matrix BY POINTER (`SparseMatrix_Double *`),
         # unlike the C++ `SparseFactor` entry point which takes it by value. A
         # hand-typed by-value signature here once crashed libSparse with SIGILL on
@@ -1741,7 +1742,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         nfopts = Ref(new_options)
         factref = Ref(aa_fact._factorization)
         GC.@preserve A begin
-            _sparse_refactor!(factref, A.matrix, nfopts, Val(family))
+            _sparse_refactor!(factref, A.matrix, nfopts, Val(family), aa_fact._workspace)
         end
         new_fact = factref[]
         message = _take_reported_error()
