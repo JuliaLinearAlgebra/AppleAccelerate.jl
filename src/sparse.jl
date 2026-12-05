@@ -195,6 +195,23 @@ struct SparseSymbolicFactorOptions
     reportError::Ptr{Cvoid} # arg: Cstring, assuming null-terminated.
 end
 
+# libSparse's reportError callback. libSparse calls it on the thread that made the
+# call, and when it returns, the call returns with a failed status (Solve.h). Throwing
+# here instead would unwind through libSparse's frames and leak what it allocated, so
+# the message is recorded for the caller, which throws once back in Julia (see
+# `_take_reported_error`).
+function _report_error(text::Cstring)
+    try
+        task_local_storage(:AppleAccelerate_libsparse_error, unsafe_string(text))
+    catch
+    end
+    return nothing
+end
+
+# the message libSparse reported during the last call on this task, if any, cleared
+_take_reported_error() =
+    pop!(task_local_storage(), :AppleAccelerate_libsparse_error, nothing)::Union{String,Nothing}
+
 SparseSymbolicFactorOptions() = SparseSymbolicFactorOptions(
     SparseDefaultControl,
     SparseOrderDefault,
@@ -204,7 +221,7 @@ SparseSymbolicFactorOptions() = SparseSymbolicFactorOptions(
     # @cfunction would have to join the runtime and can wait on a GC forever
     cglobal(:malloc),
     cglobal(:free),
-    @cfunction(text->error(unsafe_string(text)), Cvoid, (Cstring, ))
+    @cfunction(_report_error, Cvoid, (Cstring, ))
 )
 
 struct DenseVector{T<:vTypes}
@@ -1447,21 +1464,19 @@ function factor!(aa_fact::AAFactorization{T},
         # matrixObj.matrix holds raw pointers into the CSC buffers; keep the
         # owning wrapper alive across the factorization call.
         fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact.matrixObj.matrix, sfopts, nfopts)
+        message = _take_reported_error()
         if fact.status == SparseStatusOk || (!check && _recoverable(fact))
             # with check = false, a failed numeric factorization is kept: its symbolic
             # factorization stays valid for refactor!
             aa_fact._symbolic_options, aa_fact._numeric_options = sfopts, nfopts
             aa_fact._factorization = fact
         else
-            # The factorization failed (e.g. singular matrix). Free whatever
-            # SparseFactor allocated for the failed attempt, but leave the
-            # original yet-to-be-factored placeholder in place so (a) the
-            # finalizer never calls SparseCleanup on a non-Ok object and
-            # (b) a subsequent factor! retries instead of silently reusing a
-            # broken factorization.
+            # Leave the yet-to-be-factored placeholder in place, so that a later
+            # factor! retries instead of reusing a broken factorization. (_release
+            # frees only a successful factorization; see `_release`.)
             _release(fact)
             # an argument error throws even with check = false
-            (check || !_recoverable(fact)) && _libsparse_throw(fact.status, "factor")
+            (check || !_recoverable(fact)) && _libsparse_throw(fact.status, "factor", message)
         end
     end
     return aa_fact
@@ -1490,25 +1505,29 @@ LinearAlgebra.issuccess(f::AAFactorization) = f._factorization.status == SparseS
 
 # Translate a libSparse status code into a typed Julia exception. SparseStatusOk
 # is a no-op so callers can write `_libsparse_throw(result.status, ...)` after
-# every libSparse call without branching.
-function _libsparse_throw(status::SparseStatus_t, op::AbstractString)
+# every libSparse call without branching. `message` is what libSparse reported
+# through its reportError callback.
+function _libsparse_throw(status::SparseStatus_t, op::AbstractString,
+                          message::Union{String,Nothing} = nothing)
     status == SparseStatusOk && return
     status == SparseMatrixIsSingular &&
         throw(LinearAlgebra.SingularException(0))
-    status == SparseParameterError &&
-        throw(ArgumentError("libSparse $(op) failed: parameter error " *
-            "(possibly: matrix lacks the properties required by this factorization, " *
-            "or factorization is unavailable on this macOS version)"))
+    detail = message === nothing ? "" : ": $message"
+    status == SparseParameterError && throw(ArgumentError(
+        "libSparse $(op) failed: parameter error" *
+        (message === nothing ? " (possibly: the matrix lacks the properties required " *
+         "by this factorization, or the factorization is unavailable on this macOS " *
+         "version)" : detail)))
     # a factorization kept with check = false, used by factor! or a solve
     op == "kept" &&
         error("cannot solve with a failed factorization (issuccess(f) is false); " *
               "refactorize it with new values through refactor! first")
     status == SparseStatusFailed &&
         error("libSparse $(op) failed (check that the matrix has the correct " *
-              "properties for this factorization)")
+              "properties for this factorization)$(detail)")
     status == SparseInternalError &&
-        error("libSparse $(op) failed: internal error")
-    error("libSparse $(op) failed: status=$(status)")
+        error("libSparse $(op) failed: internal error$(detail)")
+    error("libSparse $(op) failed: status=$(status)$(detail)")
 end
 
 """
@@ -1670,6 +1689,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
             _sparse_refactor!(factref, A.matrix, nfopts, Val(family))
         end
         new_fact = factref[]
+        message = _take_reported_error()
     else
         # libSparse applies this scaling only in a combined symbolic and numeric
         # factorization, and reports an error otherwise
@@ -1681,10 +1701,14 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
             "a failed factorization that uses SparseScalingHungarianScalingAndOrdering " *
             "cannot be refactorized; build a new factorization with factor"))
         old_fact = aa_fact._factorization
-        # libSparse reports argument errors through the reportError callback, which
-        # throws, so a call that returns has computed new numeric factors, possibly failed
         new_fact = GC.@preserve A SparseFactor(old_fact.symbolicFactorization, A.matrix,
                                                new_options)
+        message = _take_reported_error()
+        if !(new_fact.status == SparseStatusOk || _recoverable(new_fact))
+            # an argument error: keep the current factorization
+            _release(new_fact)
+            _libsparse_throw(new_fact.status, "refactor", message)
+        end
         _release(old_fact)
     end
     aa_fact._numeric_options = new_options
@@ -1694,7 +1718,8 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     # input, and dropping the old wrapper avoids confusion about which values
     # the factorization reflects.
     aa_fact.matrixObj = A
-    (check || !_recoverable(new_fact)) && _libsparse_throw(new_fact.status, "refactor")
+    # an argument error throws even with check = false
+    (check || !_recoverable(new_fact)) && _libsparse_throw(new_fact.status, "refactor", message)
     return aa_fact
 end
 
@@ -2419,7 +2444,7 @@ function update_partial_lu!(f::AAFactorization{T},
         _update_partial_lu!(fref, idx, A_new.matrix)
     end
     newfac = fref[]
-    _libsparse_throw(newfac.status, "update_partial_lu")
+    _libsparse_throw(newfac.status, "update_partial_lu", _take_reported_error())
     f._factorization = newfac
     f.matrixObj = A_new
     return f

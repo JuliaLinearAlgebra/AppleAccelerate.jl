@@ -220,6 +220,9 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
                 AA.SparseParameterError, "factor")
             @test_throws ErrorException AA._libsparse_throw(
                 AA.SparseStatusFailed, "factor")
+            # the message libSparse reported
+            @test_throws "libSparse factor failed: parameter error: bad" AA._libsparse_throw(
+                AA.SparseParameterError, "factor", "bad")
             @test_throws ErrorException AA._libsparse_throw(
                 AA.SparseInternalError, "factor")
             # Unknown / unmapped status falls through to the generic branch.
@@ -406,9 +409,11 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
                 factor!(f, AppleAccelerate.SparseFactorizationCholesky)
             catch err3
             end
-            @test startswith(sprint(showerror, err3),
-                "Cannot perform symmetric matrix factorization"
-            )
+            # libSparse's message, through an ArgumentError
+            @test err3 isa ArgumentError
+            @test occursin("Cannot perform symmetric matrix factorization", sprint(showerror, err3))
+            # no message is left over for a later call
+            @test AppleAccelerate._take_reported_error() === nothing
         end
 
         @testset "DimensionMismatch errors" begin
@@ -1823,7 +1828,7 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test cholesky!(c, P; check = false) === c
         @test issuccess(c)
         # argument errors throw even with check = false
-        @test_throws ErrorException AA.factor(SparseMatrixCSC{T,Int64}(sprandn(6, 4, 0.5)), :cholesky; check = false)
+        @test_throws ArgumentError AA.factor(SparseMatrixCSC{T,Int64}(sprandn(6, 4, 0.5)), :cholesky; check = false)
     end
 
     @testset "check = false: QR and unpivoted LDLᵀ $T" for T in (Float32, Float64)
