@@ -411,9 +411,8 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
                 factor!(f, AppleAccelerate.SparseFactorizationCholesky)
             catch err3
             end
-            @test startswith(sprint(showerror, err3),
-                "Cannot perform symmetric matrix factorization"
-            )
+            @test err3 isa ArgumentError
+            @test occursin("stored as one triangle", sprint(showerror, err3))
         end
 
         @testset "DimensionMismatch errors" begin
@@ -1714,5 +1713,35 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         f = AA.factor(C, :ldlt)
         @test issymmetric(f.matrixObj)
         @test Matrix(C) * AA.solve(f, b) ≈ b rtol = tol
+    end
+    @testset "one-triangle storage: guards and entry points" begin
+        AA = AppleAccelerate
+        n = 8
+        K = spdiagm(-1 => ones(n - 1), 0 => fill(4.0, n), 1 => ones(n - 1))
+        b = rand(n)
+        # Cholesky and LDLᵀ read only one-triangle storage, and say how to get it
+        for kind in (:cholesky, :ldlt)
+            err = try AA.factor(AASparseMatrix(K), kind); nothing catch e; e end
+            @test err isa ArgumentError && occursin("Symmetric(S, :L)", sprint(showerror, err))
+        end
+        # refactor! with a SparseMatrixCSC reads one triangle only, so it tests the values
+        f = AA.factor(Symmetric(K, :L), :ldlt)
+        U = copy(K); U[1, 2] += 5
+        @test_throws ArgumentError AA.refactor!(f, U)
+        @test Matrix(K) * AA.solve(f, b) ≈ b                 # left as it was
+        AA.refactor!(f, 2K)
+        @test 2 * Matrix(K) * AA.solve(f, b) ≈ b
+        H = spdiagm(-1 => fill(1.0im, n - 1), 0 => fill(4.0 + 0im, n), 1 => fill(-1.0im, n - 1))
+        g = AA.factor(Hermitian(H, :L), :cholesky)
+        @test_throws ArgumentError AA.refactor!(g, spdiagm(-1 => fill(1.0im, n - 1), 0 => fill(4.0 + 0im, n), 1 => fill(1.0im, n - 1)))  # symmetric, not Hermitian
+        AA.refactor!(g, 2H)
+        @test 2 * Matrix(H) * AA.solve(g, complex(b)) ≈ b
+        # solve and AAFactorization take the wrappers too, as factor does
+        @test Matrix(K) * AA.solve(Symmetric(K, :L), b) ≈ b
+        @test 2 * Matrix(K) * AA.solve(Symmetric(sparse(Int.(K .* 2)), :U), b) ≈ b
+        @test Matrix(H) * AA.solve(Hermitian(H, :U), complex(b)) ≈ b
+        F = AAFactorization(Symmetric(K, :U))
+        @test issymmetric(F.matrixObj)
+        @test Matrix(K) * AA.solve(F, b) ≈ b
     end
 end
