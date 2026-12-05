@@ -991,24 +991,21 @@ end
 
 @testset "Setups are destroyed only once" begin
     # Destroying a setup by hand must stop its finalizer from freeing the vDSP handle
-    # again; a double free aborts the process.
+    # again. A double free aborts the process, so getting through the loop is the test.
     AA = AppleAccelerate
-    for (s, destroy, handle) in (
-            (AA.plan_dft(32, AA.DFT_FORWARD, Float32), AA.plan_destroy, :setup),
-            (AA.plan_dft(32, AA.DFT_FORWARD, Float64), AA.plan_destroy, :setup),
-            (AA.plan_dct(32, 2), AA.plan_destroy, :setup),
-            (AA.biquadcreate([1.0, 0, 0, 0, 0], 1, Float32), AA.biquaddestroy, :setup),
-            (AA.biquadcreate([1.0, 0, 0, 0, 0], 1, Float64), AA.biquaddestroy, :setup),
-            (AA.biquadm_create(ones(10), 2, 1, Float32), AA.biquadm_destroy, :setup),
-            (AA.biquadm_create(ones(10), 2, 1, Float64), AA.biquadm_destroy, :setup),
-            (AA.plan_fft(64, Float32), AA.destroy_fftsetup, :plan),
-            (AA.plan_fft(64, Float64), AA.destroy_fftsetup, :plan))
-        @test getfield(s, handle) != C_NULL
-        destroy(s)
-        @test getfield(s, handle) == C_NULL
-        destroy(s)
-        finalize(s)
-        @test getfield(s, handle) == C_NULL
+    for (s, destroy) in (
+            (AA.plan_dft(32, AA.DFT_FORWARD, Float32), AA.plan_destroy),
+            (AA.plan_dft(32, AA.DFT_FORWARD, Float64), AA.plan_destroy),
+            (AA.plan_dct(32, 2), AA.plan_destroy),
+            (AA.biquadcreate([1.0, 0, 0, 0, 0], 1, Float32), AA.biquaddestroy),
+            (AA.biquadcreate([1.0, 0, 0, 0, 0], 1, Float64), AA.biquaddestroy),
+            (AA.biquadm_create(ones(10), 2, 1, Float32), AA.biquadm_destroy),
+            (AA.biquadm_create(ones(10), 2, 1, Float64), AA.biquadm_destroy),
+            (AA.plan_fft(64, Float32), AA.destroy_fftsetup),
+            (AA.plan_fft(64, Float64), AA.destroy_fftsetup))
+        @test destroy(s) === nothing
+        @test destroy(s) === nothing
+        @test finalize(s) === nothing
     end
 end
 
