@@ -1332,8 +1332,8 @@ function _view(A::AASparseMatrix{T}) where T
     (att & ATT_TRANSPOSE) == 0 && return :none
     return T <: Complex && (att & ATT_CONJUGATE_TRANSPOSE) != 0 ? :adjoint : :transpose
 end
-_with_view(A::AASparseMatrix, view::Symbol) =
-    view === :transpose ? transpose(A) : view === :adjoint ? adjoint(A) : A
+_with_view(A::AASparseMatrix{T}, view::Symbol) where T =
+    (view === :transpose ? transpose(A) : view === :adjoint ? adjoint(A) : A)::AASparseMatrix{T}
 function _storage_string(A::AASparseMatrix)
     kind, tri, view = _storage(A)
     name = kind == ATT_ORDINARY ? "ordinary (both triangles)" :
@@ -1652,9 +1652,10 @@ end
 
 # any index type, and any element type, converted to that of the factorization; read
 # through the same transpose or adjoint as the factored matrix
-refactor!(aa_fact::AAFactorization{T}, A::SparseMatrixCSC; options...) where T<:vTypes =
-    refactor!(aa_fact, _with_view(AASparseMatrix(eltype(A) === T ? A : SparseMatrixCSC{T}(A)),
-                                  _view(aa_fact.matrixObj)); options...)
+function refactor!(aa_fact::AAFactorization{T}, A::SparseMatrixCSC; options...) where T<:vTypes
+    B = AASparseMatrix(eltype(A) === T ? A : SparseMatrixCSC{T}(A))::AASparseMatrix{T}
+    return refactor!(aa_fact, _with_view(B, _view(aa_fact.matrixObj)); options...)
+end
 
 # LinearAlgebra-style spellings of `refactor!`, matching how SparseArrays exposes
 # symbolic-factorization reuse (`lu!(F, A)` for UMFPACK, `cholesky!(F, A)` /
