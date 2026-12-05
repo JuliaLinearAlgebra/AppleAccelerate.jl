@@ -737,9 +737,10 @@ end
 
 # Drop one reference; the compiled graph is released when the graph object and
 # every context made from it are gone (finalizer order is unspecified, and a
-# context reads the graph's memory until it is destroyed).
+# context reads the graph's memory until it is destroyed). `atomic_sub!` returns
+# the count before the subtraction, so 1 means this was the last reference.
 function _graph_release(g::BNNSGraph)
-    if Threads.atomic_sub!(g.refs, 1) == 0 && g.graph.data != C_NULL
+    if Threads.atomic_sub!(g.refs, 1) == 1 && g.graph.data != C_NULL
         if g.mapped
             @ccall munmap(g.graph.data::Ptr{Cvoid}, g.graph.size::Csize_t)::Cint
         else
