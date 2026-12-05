@@ -885,7 +885,7 @@ Multiplication (`*`) and multiply-add (`muladd!`) with both
 `transpose` creates a new matrix structure with the opposite
 transpose flag, that references the same CSC data.
 """
-mutable struct AASparseMatrix{T<:vTypes} <: AbstractMatrix{T}
+struct AASparseMatrix{T<:vTypes} <: AbstractMatrix{T}
     matrix::SparseMatrix{T}
     _colptr::Vector{Clong}
     _rowval::Vector{Cint}
@@ -1669,8 +1669,8 @@ end
 [`AAPreconditioner`](@ref). Wraps a libSparse `SparseOpaquePreconditioner`; the
 backing memory is released by a finalizer."""
 mutable struct AAPreconditioner{T<:vTypes}
-    _p::SparseOpaquePreconditioner{T}
-    _matrix::AASparseMatrix{T}   # keep the source matrix rooted for the handle's life
+    const _p::SparseOpaquePreconditioner{T}
+    const _matrix::AASparseMatrix{T}   # keep the source matrix rooted for the handle's life
 end
 
 function _precond_symbol(p::Symbol)
@@ -1974,7 +1974,7 @@ end
 [`AAFactorization`](@ref), created with [`subfactor`](@ref). Holds a *borrowed*
 reference into its parent factorization (kept alive by this object), so it needs
 no separate release. Apply it with `*` (multiply) or `\\` (solve)."""
-mutable struct AASubfactor{T<:vTypes}
+struct AASubfactor{T<:vTypes}
     _sub::SparseOpaqueSubfactor{T}
     _parent::AAFactorization{T}
 end

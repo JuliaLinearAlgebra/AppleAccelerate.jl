@@ -1933,7 +1933,7 @@ Preallocated split-complex scratch buffer for the temp-buffer FFT variants
 automatically (`length(x)` elements, which is always sufficient). Reusable across
 transforms of the same or smaller size.
 """
-mutable struct FFTWorkspace{T<:Union{Float32,Float64}}
+struct FFTWorkspace{T<:Union{Float32,Float64}}
     realp::Vector{T}
     imagp::Vector{T}
 end
@@ -2736,9 +2736,9 @@ bfft32(x::StridedVector{ComplexF32}) = _fft32(x, FFT_INVERSE)
 # unnormalized (scaled by N).
 
 mutable struct InterleavedDFTSetup{T}
-    setup::Ptr{Cvoid}
-    length::Int
-    direction::Int
+    const setup::Ptr{Cvoid}
+    const length::Int
+    const direction::Int
 
     function InterleavedDFTSetup{T}(setup::Ptr{Cvoid}, length::Int, direction::Int) where {T}
         obj = new{T}(setup, length, direction)

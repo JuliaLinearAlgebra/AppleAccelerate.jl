@@ -376,17 +376,14 @@ Use with [`bnns_random_fill_uniform!`](@ref),
 [`bnns_random_state`](@ref)/[`bnns_random_state!`](@ref) round-trip.
 """
 mutable struct BNNSRandomGenerator
-    handle::Ptr{Cvoid}
+    const handle::Ptr{Cvoid}
     function BNNSRandomGenerator(seed::Union{Integer,Nothing} = nothing)
         h = seed === nothing ?
             LA.BNNSCreateRandomGenerator(LA.BNNSRandomGeneratorMethod(LA.BNNSRandomGeneratorMethodAES_CTR), C_NULL) :
             LA.BNNSCreateRandomGeneratorWithSeed(LA.BNNSRandomGeneratorMethod(LA.BNNSRandomGeneratorMethodAES_CTR), UInt64(seed), C_NULL)
         h == C_NULL && error("BNNSCreateRandomGenerator returned NULL")
         g = new(h)
-        finalizer(g) do x
-            x.handle == C_NULL || LA.BNNSDestroyRandomGenerator(x.handle)
-            x.handle = C_NULL
-        end
+        finalizer(x -> LA.BNNSDestroyRandomGenerator(x.handle), g)
         return g
     end
 end
@@ -509,18 +506,15 @@ Add reference points with [`bnns_knn_load!`](@ref) and query with
 [`bnns_knn_query`](@ref).
 """
 mutable struct BNNSNearestNeighbors
-    handle::Ptr{Cvoid}
-    n_neighbors::Int
+    const handle::Ptr{Cvoid}
+    const n_neighbors::Int
     function BNNSNearestNeighbors(max_samples::Integer, n_features::Integer,
                                   n_neighbors::Integer; T::Type = Float32)
         h = LA.BNNSCreateNearestNeighbors(Cuint(max_samples), Cuint(n_features),
                 Cuint(n_neighbors), _bnns_dt(T), C_NULL)
         h == C_NULL && error("BNNSCreateNearestNeighbors returned NULL")
         knn = new(h, Int(n_neighbors))
-        finalizer(knn) do x
-            x.handle == C_NULL || LA.BNNSDestroyNearestNeighbors(x.handle)
-            x.handle = C_NULL
-        end
+        finalizer(x -> LA.BNNSDestroyNearestNeighbors(x.handle), knn)
         return knn
     end
 end
@@ -628,7 +622,7 @@ default. `optimization` is `:performance` or `:ir_size`. Individual fields can
 also be read/written with the accessor functions below.
 """
 mutable struct BNNSGraphCompileOptions
-    opts::LA.bnns_graph_compile_options_t
+    const opts::LA.bnns_graph_compile_options_t
     function BNNSGraphCompileOptions(; single_thread = nothing, generate_debug_info = nothing,
                                      optimization = nothing, log_mask = nothing,
                                      output_path = nothing, output_fd = nothing)
@@ -715,8 +709,8 @@ are accepted by BNNS.
 """
 mutable struct BNNSGraph
     graph::LA.bnns_graph_t
-    mapped::Bool                    # compiled into an mmap'd output file -> munmap, not free
-    refs::Threads.Atomic{Int}       # 1 for the graph + 1 per live context
+    const mapped::Bool              # compiled into an mmap'd output file -> munmap, not free
+    const refs::Threads.Atomic{Int} # 1 for the graph + 1 per live context
     function BNNSGraph(filename::AbstractString; func = nothing,
                        options::BNNSGraphCompileOptions = BNNSGraphCompileOptions())
         ispath(filename) || throw(ArgumentError("BNNSGraph: no such model: $filename"))
@@ -877,8 +871,8 @@ concurrent inference. Feed it to [`bnns_graph_run`](@ref) /
 [`bnns_graph_run!`](@ref), or to the low-level [`bnns_graph_execute!`](@ref).
 """
 mutable struct BNNSGraphContext
-    ctx::LA.bnns_graph_context_t
-    graph::BNNSGraph
+    const ctx::LA.bnns_graph_context_t
+    const graph::BNNSGraph
     function BNNSGraphContext(c::LA.bnns_graph_context_t, g::BNNSGraph)
         c.data == C_NULL && error("BNNSGraphContextMake returned NULL")
         Threads.atomic_add!(g.refs, 1)
