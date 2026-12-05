@@ -2424,7 +2424,7 @@ for (T, sym) in _UPDATE_LU_SYMS
 end
 
 """
-    update_partial_lu!(f::AAFactorization, updated, A_new)
+    update_partial_lu!(f::AAFactorization, updated, A_new; check = true)
 
 Apply a partial LU refactorization to `f` in place: recompute only the factor
 values that a from-scratch LU of `A_new` would change, given that just the
@@ -2438,12 +2438,16 @@ sparsity pattern** as the original.
 `factor!(f, SparseFactorizationLUUnpivoted)`. Requires macOS 15.5+.
 `Float32`/`Float64`/`ComplexF32`/`ComplexF64`. Returns `f`.
 
+The update overwrites the numeric factors in place, so `f` holds its result even if
+it fails: like [`refactor!`](@ref), it then throws, unless `check = false`, and
+`issuccess` tells the outcome.
+
 Distinct from [`refactor!`](@ref), which recomputes the entire numeric
 factorization.
 """
 function update_partial_lu!(f::AAFactorization{T},
         updated::AbstractVector{<:Tuple{Integer,Integer}},
-        A_new::AASparseMatrix{T}) where {T<:vTypes}
+        A_new::AASparseMatrix{T}; check::Bool = true) where {T<:vTypes}
     fac = f._factorization
     fac.status == SparseStatusOk || throw(ArgumentError(
         "update_partial_lu! requires a successful factorization; call factor! first, or " *
@@ -2465,9 +2469,12 @@ function update_partial_lu!(f::AAFactorization{T},
         _update_partial_lu!(fref, idx, A_new.matrix)
     end
     newfac = fref[]
-    _throw_failure(newfac, "update_partial_lu", _take_reported_error())
+    message = _take_reported_error()
+    # the numeric factors were updated in place, so f holds the result even if it failed
     f._factorization = newfac
     f.matrixObj = A_new
+    # an argument error throws even with check = false
+    (check || !_numerical_failure(newfac)) && _throw_failure(newfac, "update_partial_lu", message)
     return f
 end
 

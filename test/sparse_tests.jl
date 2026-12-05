@@ -1250,6 +1250,11 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
                 b = randn(T, n)
                 x = AppleAccelerate.solve(f, b)
                 @test isapprox(x, Matrix(Anew) \ b; rtol = tol)
+                # it takes check, like refactor!
+                @test AppleAccelerate.update_partial_lu!(f, upd, AppleAccelerate.AASparseMatrix(Acsc);
+                                                         check = false) === f
+                @test issuccess(f)
+                @test isapprox(AppleAccelerate.solve(f, b), Matrix(Acsc) \ b; rtol = tol)
             end
 
             @testset "guards" begin
