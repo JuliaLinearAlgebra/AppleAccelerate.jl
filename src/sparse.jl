@@ -1295,6 +1295,8 @@ function _detect_structure(S::SparseMatrixCSC, kind::SparseFactorization_t)
     if symmetric_kind && ishermitian(S)
         return AASparseMatrix(eltype(S) <: Complex ? Hermitian(S, :L) : Symmetric(S, :L))
     elseif symmetric_kind && kind != SparseFactorizationTBD
+        # a rectangular matrix: DimensionMismatch, as LinearAlgebra's cholesky and ldlt throw
+        LinearAlgebra.checksquare(S)
         issymmetric(S) || throw(ArgumentError(
             "$kind needs a symmetric or Hermitian matrix, but the matrix is neither"))
         return AASparseMatrix(Symmetric(S, :L))
