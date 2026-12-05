@@ -200,8 +200,10 @@ SparseSymbolicFactorOptions() = SparseSymbolicFactorOptions(
     SparseOrderDefault,
     C_NULL,
     C_NULL,
-    @cfunction(Libc.malloc, Ptr{Cvoid}, (Csize_t,)),
-    @cfunction(Libc.free, Cvoid, (Ptr{Cvoid},)),
+    # C's own malloc/free: libSparse calls them from its worker threads, where a Julia
+    # @cfunction would have to join the runtime and can wait on a GC forever
+    cglobal(:malloc),
+    cglobal(:free),
     @cfunction(text->error(unsafe_string(text)), Cvoid, (Cstring, ))
 )
 
@@ -1194,10 +1196,7 @@ function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
                           SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T))
     return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
-        if !(aa_fact._factorization.status in (SparseYetToBeFactored,
-                                                            SparseStatusReleased))
-            SparseCleanup(aa_fact._factorization)
-        end
+        _release(aa_fact._factorization)
     end
 end
 
@@ -1278,6 +1277,42 @@ for (T, suff, kind) in _REFACTOR_KINDS
                                pointer(workspace))
         end
         return fact[]
+    end
+end
+
+# Hungarian scalings that libSparse mishandles, checked before it allocates anything:
+# the scaling and ordering exists for LU and QR only (libSparse reports an error for the
+# others, through a callback that leaks what it allocated), and the scaling alone gives
+# NaN solutions of an LDLᵀ or Cholesky factorization of a matrix stored as its upper
+# triangle.
+function _check_scaling(kind::SparseFactorization_t, A::AASparseMatrix, scaling)
+    scaling == SparseScalingHungarianScalingAndOrdering && _refactor_family(kind) == :Symmetric &&
+        throw(ArgumentError("SparseScalingHungarianScalingAndOrdering applies to LU and QR " *
+                            "factorizations only, not $kind"))
+    scaling == SparseScalingHungarianScalingOnly && _refactor_family(kind) == :Symmetric &&
+        (A.matrix.structure.attributes & ATT_TRIANGLE_MASK) == ATT_UPPER_TRIANGLE &&
+        throw(ArgumentError("SparseScalingHungarianScalingOnly gives wrong solutions of $kind " *
+                            "for a matrix stored as its upper triangle; store the lower one"))
+    return
+end
+
+# Release a numeric factorization. libSparse's SparseCleanup releases only an Ok one: a
+# failed factorization may hold numeric factors that libSparse cannot release (releasing
+# it as if Ok aborts in some cases), so it is left as libSparse returned it.
+function _release(fact::SparseOpaqueFactorization)
+    fact.status == SparseStatusOk && SparseCleanup(fact)
+    return
+end
+
+# Take a reference on a numeric factorization, for an object that outlives its owner's
+# current factors (a subfactor), as libSparse's SparseCreateSubfactor does.
+for (T, suff) in _RAW_SUFFIX
+    sym = Symbol(:_SparseRetainNumeric_, suff)
+    RawFactor = Symbol(:SparseOpaqueFactorization_, suff)
+    @eval function _retain(fact::SparseOpaqueFactorization{$T})
+        r = Ref(fact)
+        GC.@preserve r LibAccelerate.$sym(_rawptr(LibAccelerate.$RawFactor, r))
+        return fact
     end
 end
 
@@ -1399,6 +1434,7 @@ function factor!(aa_fact::AAFactorization{T},
                    (nrow == ncol && lu_ok)        ? SparseFactorizationLU :
                                                     SparseFactorizationQR
         end
+        _check_scaling(kind, aa_fact.matrixObj, nfopts.scalingMethod)
         # matrixObj.matrix holds raw pointers into the CSC buffers; keep the
         # owning wrapper alive across the factorization call.
         fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact.matrixObj.matrix, sfopts, nfopts)
@@ -1412,7 +1448,7 @@ function factor!(aa_fact::AAFactorization{T},
             # finalizer never calls SparseCleanup on a non-Ok object and
             # (b) a subsequent factor! retries instead of silently reusing a
             # broken factorization.
-            SparseCleanup(fact)
+            _release(fact)
             _libsparse_throw(fact.status, "factor")
         end
     end
@@ -1575,6 +1611,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     family = _refactor_family(aa_fact._factorization.symbolicFactorization.type)
     family == :Symmetric && T <: Complex && ishermitian(A) && (family = :Hermitian)
     new_options = _numeric_options_with(aa_fact, scaling, pivot_tolerance, zero_tolerance)
+    _check_scaling(aa_fact._factorization.symbolicFactorization.type, A, new_options.scalingMethod)
     # The stored options are those libSparse applied to the current numeric factors
     # (they are stored only once applied), which its in-place refactorization keeps.
     # libSparse's own record cannot be read back after a failed factorization.
@@ -1599,10 +1636,10 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         new_fact = GC.@preserve A SparseFactor(old_fact.symbolicFactorization, A.matrix,
                                                new_options)
         if new_fact.status != SparseStatusOk
-            new_fact.status in (SparseYetToBeFactored, SparseStatusReleased) || SparseCleanup(new_fact)
+            _release(new_fact)
             _libsparse_throw(new_fact.status, "refactor")
         end
-        SparseCleanup(old_fact)
+        _release(old_fact)
     end
     aa_fact._numeric_options = new_options
     aa_fact._factorization = new_fact
@@ -2179,8 +2216,9 @@ function subfactor(f::AAFactorization{T}, which::SparseSubfactor_t) where {T<:vT
     fac.status == SparseStatusOk ||
         throw(ArgumentError("subfactor requires a completed factorization"))
     ws, wp = GC.@preserve f _subfactor_ws(which, fac)
-    sub = SparseOpaqueSubfactor{T}(_subfactor_attributes(which), which, fac, ws, wp)
-    return AASubfactor{T}(sub, f)
+    # the subfactor holds its own reference: refactor! may release f's current factors
+    sub = SparseOpaqueSubfactor{T}(_subfactor_attributes(which), which, _retain(fac), ws, wp)
+    return finalizer(s -> _release(s._sub.factor), AASubfactor{T}(sub, f))
 end
 
 # The subfactor multiply/solve C++ entry points allocate their own scratch

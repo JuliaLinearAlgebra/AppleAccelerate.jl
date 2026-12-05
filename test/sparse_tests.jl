@@ -1745,5 +1745,20 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test 2 * Matrix(S)' * AA.solve(q, bc) ≈ bc
         AA.refactor!(q, 3S)
         @test 3 * Matrix(S)' * AA.solve(q, bc) ≈ bc
+        # a subfactor holds its own reference on the factors: refactor! with new options
+        # releases f's old ones
+        c = AA.factor(AASparseMatrix(tril(K + 8I), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE), :cholesky)
+        sub = AA.subfactor(c, AA.SparseSubfactorL)
+        y = sub * b
+        AA.refactor!(c, AASparseMatrix(tril(2K + 16I), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE); pivot_tolerance = 0.3)
+        GC.gc()
+        @test sub * b == y
+        # Hungarian scalings that libSparse mishandles for LDLᵀ and Cholesky
+        if something(AA.get_macos_version(), v"0.0.0") >= v"26"
+            @test_throws ArgumentError AA.factor(L, :ldlt; scaling = AA.SparseScalingHungarianScalingAndOrdering)
+            @test_throws ArgumentError AA.factor(U, :ldlt; scaling = AA.SparseScalingHungarianScalingOnly)
+            @test_throws ArgumentError AA.refactor!(AA.factor(U, :ldlt), U; scaling = AA.SparseScalingHungarianScalingOnly)
+            @test Matrix(K) * AA.solve(AA.factor(L, :ldlt; scaling = AA.SparseScalingHungarianScalingOnly), b) ≈ b
+        end
     end
 end
