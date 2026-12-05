@@ -183,8 +183,10 @@ SparseNumericFactorOptions(T::Type) = SparseNumericFactorOptions(
     eps(real(T))*1e-4
 )
 
-# Note: to use system defaults, values of malloc/free should be
-# nil, which is *not the same* as C_NULL.
+# malloc and free must be valid function pointers: although Solve.h says that NULL
+# selects the system allocator, libSparse calls them without a null check (a NULL
+# malloc segfaults in the first factorization). The defaults are the system's, as in
+# Apple's `_SparseDefaultSymbolicFactorOptions` (see `SparseSymbolicFactorOptions()`).
 struct SparseSymbolicFactorOptions
     control::SparseControl_t
     orderMethod::SparseOrder_t
@@ -195,6 +197,23 @@ struct SparseSymbolicFactorOptions
     reportError::Ptr{Cvoid} # arg: Cstring, assuming null-terminated.
 end
 
+# libSparse's reportError callback. libSparse calls it on the thread that made the
+# call, and when it returns, the call returns with a failed status (Solve.h). Throwing
+# here instead would unwind through libSparse's frames and leak what it allocated, so
+# the message is recorded for the caller, which throws once back in Julia (see
+# `_take_reported_error`).
+function _report_error(text::Cstring)
+    try
+        task_local_storage(:AppleAccelerate_libsparse_error, unsafe_string(text))
+    catch
+    end
+    return nothing
+end
+
+# the message libSparse reported during the last call on this task, if any, cleared
+_take_reported_error() =
+    pop!(task_local_storage(), :AppleAccelerate_libsparse_error, nothing)::Union{String,Nothing}
+
 SparseSymbolicFactorOptions() = SparseSymbolicFactorOptions(
     SparseDefaultControl,
     SparseOrderDefault,
@@ -202,9 +221,11 @@ SparseSymbolicFactorOptions() = SparseSymbolicFactorOptions(
     C_NULL,
     # C's own malloc/free: libSparse calls them from its worker threads, where a Julia
     # @cfunction would have to join the runtime and can wait on a GC forever
-    cglobal(:malloc),
-    cglobal(:free),
-    @cfunction(text->error(unsafe_string(text)), Cvoid, (Cstring, ))
+    # (looked up in libSystem itself, so that no other library loaded in the process
+    # that exports these names can be picked instead)
+    cglobal((:malloc, "/usr/lib/libSystem.B.dylib")),
+    cglobal((:free, "/usr/lib/libSystem.B.dylib")),
+    @cfunction(_report_error, Cvoid, (Cstring, ))
 )
 
 struct DenseVector{T<:vTypes}
@@ -1400,6 +1421,31 @@ computed. A factorization that is already computed is left as is; use
 [`refactor!`](@ref) to recompute it (passing options to `factor!` then throws, as
 they would not apply).
 
+If the factorization fails numerically, `factor!` throws the exception of the
+corresponding `LinearAlgebra` factorization, unless `check = false`:
+
+  - Cholesky (and CholeskyAtA) of a matrix that is not positive definite:
+    `PosDefException`;
+  - unpivoted LDLᵀ or LU with a zero pivot: `ZeroPivotException`;
+  - QR of a singular matrix, or any factorization of a structurally singular matrix:
+    `SingularException`.
+
+libSparse does not report where the factorization failed, so the index these
+exceptions hold is `0`. With `check = false`, `factor!` keeps the failed
+factorization instead, and `issuccess` returns `false`; [`refactor!`](@ref) can
+reuse its symbolic part once the values change, except for a structurally singular
+matrix, which has none (build a new factorization with [`factor`](@ref)). Solving
+with a failed factorization throws the exception of its failure.
+
+These are the exceptions of SparseArrays' CHOLMOD and UMFPACK factorizations,
+which also report the index `0` and also throw when solving with a failed
+factorization.
+
+Invalid arguments throw an `ArgumentError`, even with `check = false`: for
+example, Cholesky or LDLᵀ of a matrix that is not symmetric or Hermitian, as with
+CHOLMOD. A rectangular matrix throws a `DimensionMismatch`, as with `cholesky` and
+`ldlt`.
+
 $(_OPTIONS_DOC)
 
 !!! note "Complex symmetric (not Hermitian)"
@@ -1416,11 +1462,14 @@ $(_OPTIONS_DOC)
 function factor!(aa_fact::AAFactorization{T},
             kind::SparseFactorization_t = SparseFactorizationTBD;
             order = nothing, scaling = nothing, pivot_tolerance = nothing,
-            zero_tolerance = nothing) where T<:vTypes
+            zero_tolerance = nothing, check::Bool = true) where T<:vTypes
     if aa_fact._factorization.status != SparseYetToBeFactored
         all(isnothing, (order, scaling, pivot_tolerance, zero_tolerance)) || throw(ArgumentError(
             "factor! does not recompute an existing factorization, so its options would " *
             "not apply; pass the numeric options to refactor! instead"))
+        # a factorization kept after a failure (check = false) is not recomputed either;
+        # the solves call factor!, so this is also what makes them throw on one
+        check && _throw_failure(aa_fact._factorization, "factor")
     end
     if aa_fact._factorization.status == SparseYetToBeFactored
         sfopts = _symbolic_options_with(aa_fact, order)
@@ -1434,44 +1483,87 @@ function factor!(aa_fact::AAFactorization{T},
                    (nrow == ncol && lu_ok)        ? SparseFactorizationLU :
                                                     SparseFactorizationQR
         end
+        # a symmetric factorization of a rectangular matrix: DimensionMismatch, as
+        # LinearAlgebra's cholesky and ldlt throw (libSparse reports a parameter error)
+        kind in _SYMMETRIC_KINDS && LinearAlgebra.checksquare(aa_fact.matrixObj)
         _check_scaling(kind, aa_fact.matrixObj, nfopts.scalingMethod)
         # matrixObj.matrix holds raw pointers into the CSC buffers; keep the
         # owning wrapper alive across the factorization call.
         fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact.matrixObj.matrix, sfopts, nfopts)
-        if fact.status == SparseStatusOk
+        message = _take_reported_error()
+        if fact.status == SparseStatusOk || (!check && _numerical_failure(fact))
+            # with check = false, a failed factorization is kept; its symbolic
+            # factorization, if any, stays valid for refactor!
             aa_fact._symbolic_options, aa_fact._numeric_options = sfopts, nfopts
             aa_fact._factorization = fact
         else
-            # The factorization failed (e.g. singular matrix). Free whatever
-            # SparseFactor allocated for the failed attempt, but leave the
-            # original yet-to-be-factored placeholder in place so (a) the
-            # finalizer never calls SparseCleanup on a non-Ok object and
-            # (b) a subsequent factor! retries instead of silently reusing a
-            # broken factorization.
+            # Leave the yet-to-be-factored placeholder in place, so that a later
+            # factor! retries instead of reusing a broken factorization. (_release
+            # frees only a successful factorization; see `_release`.)
             _release(fact)
-            _libsparse_throw(fact.status, "factor")
+            _libsparse_throw(fact.status, "factor", kind, message)
         end
     end
+    return aa_fact
 end
 
-# Translate a libSparse status code into a typed Julia exception. SparseStatusOk
-# is a no-op so callers can write `_libsparse_throw(result.status, ...)` after
-# every libSparse call without branching.
-function _libsparse_throw(status::SparseStatus_t, op::AbstractString)
+# whether `f` holds a valid symbolic factorization and numeric factors, possibly
+# from a failed numeric factorization (that refactor! can recompute)
+_has_numeric(f::SparseOpaqueFactorization) =
+    f.symbolicFactorization.status == SparseStatusOk && f.numericFactorization != C_NULL
+
+# the factorizations of a symmetric or Hermitian matrix, which must be square
+const _SYMMETRIC_KINDS = (SparseFactorizationCholesky, SparseFactorizationLDLT,
+    SparseFactorizationLDLTUnpivoted, SparseFactorizationLDLTSBK, SparseFactorizationLDLTTPP)
+
+# a failure of the matrix's values or structure that `check = false` keeps, as opposed to
+# an argument error or an internal error
+_numerical_failure(f::SparseOpaqueFactorization) =
+    f.status == SparseStatusFailed || f.status == SparseMatrixIsSingular
+
+"""
+    issuccess(f::AAFactorization) -> Bool
+
+Whether `f` holds a successful factorization. `false` before the first
+factorization, and after one that failed with `check = false`.
+
+Only some factorizations detect failure: Cholesky (a matrix that is not positive
+definite), unpivoted LDLᵀ (a zero pivot) and QR (a singular matrix). The pivoting
+LDLᵀ and LU factorizations succeed on singular matrices, so `issuccess` is `true`
+for them; for LDLᵀ, [`inertia`](@ref) counts the zero pivots.
+"""
+LinearAlgebra.issuccess(f::AAFactorization) = f._factorization.status == SparseStatusOk
+
+# Throw the exception for a libSparse status. SparseStatusOk is a no-op, so callers can
+# write `_libsparse_throw(result.status, ...)` after every libSparse call. `kind` is the
+# factorization kind, which selects the LinearAlgebra exception for a numerical
+# failure; `message` is what libSparse reported through its reportError callback.
+function _libsparse_throw(status::SparseStatus_t, op::AbstractString,
+                          kind::Union{SparseFactorization_t,Nothing} = nothing,
+                          message::Union{String,Nothing} = nothing)
     status == SparseStatusOk && return
-    status == SparseMatrixIsSingular &&
-        throw(LinearAlgebra.SingularException(0))
-    status == SparseParameterError &&
-        throw(ArgumentError("libSparse $(op) failed: parameter error " *
-            "(possibly: matrix lacks the properties required by this factorization, " *
-            "or factorization is unavailable on this macOS version)"))
-    status == SparseStatusFailed &&
-        error("libSparse $(op) failed (check that the matrix has the correct " *
-              "properties for this factorization)")
-    status == SparseInternalError &&
-        error("libSparse $(op) failed: internal error")
-    error("libSparse $(op) failed: status=$(status)")
+    status == SparseMatrixIsSingular && throw(LinearAlgebra.SingularException(0))
+    if status == SparseStatusFailed
+        kind in (SparseFactorizationCholesky, SparseFactorizationCholeskyAtA) &&
+            throw(LinearAlgebra.PosDefException(0))
+        kind in (SparseFactorizationLDLTUnpivoted, SparseFactorizationLUUnpivoted) &&
+            throw(LinearAlgebra.ZeroPivotException(0))
+    end
+    detail = message === nothing ? "" : ": $message"
+    status == SparseParameterError && throw(ArgumentError(
+        "libSparse $(op) failed: parameter error" *
+        (message === nothing ? " (possibly: the matrix lacks the properties required " *
+         "by this factorization, or the factorization is unavailable on this macOS " *
+         "version)" : detail)))
+    status == SparseStatusFailed && error("libSparse $(op) failed$(detail)")
+    status == SparseInternalError && error("libSparse $(op) failed: internal error$(detail)")
+    error("libSparse $(op) failed: status=$(status)$(detail)")
 end
+
+# the exception for the failure of the factorization `f`
+_throw_failure(f::SparseOpaqueFactorization, op::AbstractString,
+               message::Union{String,Nothing} = nothing) =
+    _libsparse_throw(f.status, op, f.symbolicFactorization.type, message)
 
 """
     solve(f::AAFactorization, b::StridedVecOrMat)
@@ -1560,12 +1652,17 @@ symbolic factorization and cannot change, nor can `SparseScalingHungarianScaling
 be used, or changed from: a factorization that uses it can only be refactorized with
 its options unchanged. libSparse's in-place refactorization keeps the options of the
 original factorization, so when the numeric options differ from those of the current
-factorization, `refactor!` instead computes a new numeric factorization from the
-existing symbolic one (which also reuses the ordering and analysis, but allocates new
-factor storage).
+factorization, or when that factorization failed (see `check` below), `refactor!`
+instead computes a new numeric factorization from the existing symbolic one (which
+also reuses the ordering and analysis, but allocates new factor storage).
 
 `f` must already hold a completed factorization (call [`factor!`](@ref) or
-[`solve`](@ref) at least once first); otherwise an `ArgumentError` is thrown.
+[`solve`](@ref) at least once first); otherwise an `ArgumentError` is thrown. The
+last numeric factorization may have failed (with `check = false`): its symbolic
+factorization is reused (except with `SparseScalingHungarianScalingAndOrdering`,
+which libSparse applies only when it also builds the symbolic factorization: build a
+new one with [`factor`](@ref)). If the refactorization fails, `refactor!` throws, unless
+`check = false`, and `issuccess` tells the outcome.
 The factorization object `f` is mutated in place and returned. After
 `refactor!`, `f` references `A`'s data, so keep `A` alive as long as `f` is used.
 
@@ -1578,7 +1675,7 @@ The factorization object `f` is mutated in place and returned. After
 """
 function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
                    scaling = nothing, pivot_tolerance = nothing,
-                   zero_tolerance = nothing, order = nothing) where T<:vTypes
+                   zero_tolerance = nothing, order = nothing, check::Bool = true) where T<:vTypes
     order === nothing || throw(ArgumentError(
         "refactor! cannot change the ordering, which belongs to the symbolic " *
         "factorization; build a new factorization with factor instead"))
@@ -1586,9 +1683,12 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         "SparseScalingHungarianScalingAndOrdering also orders the matrix, so " *
         "refactor! cannot use it"))
     status = aa_fact._factorization.status
-    status == SparseStatusOk || throw(ArgumentError(
+    status == SparseYetToBeFactored && throw(ArgumentError(
         "refactor! requires an already-computed factorization; call factor! or " *
-        "solve first (current status: $status)"))
+        "solve first"))
+    _has_numeric(aa_fact._factorization) || throw(ArgumentError(
+        "the failed factorization ($status) has no symbolic factorization to reuse " *
+        "(the matrix is structurally singular); build a new factorization with factor"))
     old = aa_fact.matrixObj
     size(old) == size(A) || throw(DimensionMismatch(
         "refactor! requires matching dimensions: factored matrix is $(size(old)), " *
@@ -1614,9 +1714,12 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     _check_scaling(aa_fact._factorization.symbolicFactorization.type, A, new_options.scalingMethod)
     # The stored options are those libSparse applied to the current numeric factors
     # (they are stored only once applied), which its in-place refactorization keeps.
-    # libSparse's own record cannot be read back after a failed factorization.
+    # After a failed numeric factorization, libSparse's record of the options is not
+    # valid, and an in-place refactorization does not restore it, so recovering from a
+    # failure goes through a new numeric factorization too.
     stored = aa_fact._numeric_options
-    if (new_options.scalingMethod, new_options.pivotTolerance, new_options.zeroTolerance) ==
+    if issuccess(aa_fact) &&
+            (new_options.scalingMethod, new_options.pivotTolerance, new_options.zeroTolerance) ==
             (stored.scalingMethod, stored.pivotTolerance, stored.zeroTolerance)
         nfopts = Ref(new_options)
         factref = Ref(aa_fact._factorization)
@@ -1624,29 +1727,37 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
             _sparse_refactor!(factref, A.matrix, nfopts, Val(family))
         end
         new_fact = factref[]
-        _libsparse_throw(new_fact.status, "refactor")
+        message = _take_reported_error()
     else
         # libSparse applies this scaling only in a combined symbolic and numeric
         # factorization, and reports an error otherwise
         stored.scalingMethod == SparseScalingHungarianScalingAndOrdering && throw(ArgumentError(
+            issuccess(aa_fact) ?
             "a factorization that uses SparseScalingHungarianScalingAndOrdering can only " *
             "be refactorized with its options unchanged; build a new factorization with " *
-            "factor to change them"))
+            "factor to change them" :
+            "a failed factorization that uses SparseScalingHungarianScalingAndOrdering " *
+            "cannot be refactorized; build a new factorization with factor"))
         old_fact = aa_fact._factorization
         new_fact = GC.@preserve A SparseFactor(old_fact.symbolicFactorization, A.matrix,
                                                new_options)
-        if new_fact.status != SparseStatusOk
+        message = _take_reported_error()
+        if !(new_fact.status == SparseStatusOk || _numerical_failure(new_fact))
+            # an argument error: keep the current factorization
             _release(new_fact)
-            _libsparse_throw(new_fact.status, "refactor")
+            _throw_failure(new_fact, "refactor", message)
         end
         _release(old_fact)
     end
     aa_fact._numeric_options = new_options
+    # store the result even if it failed: libSparse has overwritten the numeric factors
     aa_fact._factorization = new_fact
     # Keep the new matrix alive: its CSC buffers now back the numeric factors'
     # input, and dropping the old wrapper avoids confusion about which values
     # the factorization reflects.
     aa_fact.matrixObj = A
+    # an argument error throws even with check = false
+    (check || !_numerical_failure(new_fact)) && _throw_failure(new_fact, "refactor", message)
     return aa_fact
 end
 
@@ -1671,8 +1782,9 @@ _is_ldlt_kind(t::SparseFactorization_t) =
 
 function _assert_refactor_kind(aa_fact::AAFactorization, pred, name::AbstractString)
     f = aa_fact._factorization
-    # If F isn't factored yet, let refactor! raise the clearer "call factor! first".
-    f.status == SparseStatusOk || return
+    # If F isn't factored yet, let refactor! raise the clearer "call factor! first";
+    # a failed factorization (check = false) still has a kind to check.
+    _has_numeric(f) || return
     pred(f.symbolicFactorization.type) || throw(ArgumentError(
         "$name requires F to hold the matching factorization kind; it holds " *
         "$(f.symbolicFactorization.type). Build F with that factorization first."))
@@ -2217,7 +2329,8 @@ function subfactor(f::AAFactorization{T}, which::SparseSubfactor_t) where {T<:vT
     factor!(f)
     fac = f._factorization
     fac.status == SparseStatusOk ||
-        throw(ArgumentError("subfactor requires a completed factorization"))
+        throw(ArgumentError("subfactor requires a successful factorization; call factor! " *
+                            "first, or refactor! after a failed one"))
     ws, wp = GC.@preserve f _subfactor_ws(which, fac)
     # the subfactor holds its own reference: refactor! may release f's current factors
     sub = SparseOpaqueSubfactor{T}(_subfactor_attributes(which), which, _retain(fac), ws, wp)
@@ -2328,7 +2441,7 @@ for (T, sym) in _UPDATE_LU_SYMS
 end
 
 """
-    update_partial_lu!(f::AAFactorization, updated, A_new)
+    update_partial_lu!(f::AAFactorization, updated, A_new; check = true)
 
 Apply a partial LU refactorization to `f` in place: recompute only the factor
 values that a from-scratch LU of `A_new` would change, given that just the
@@ -2342,15 +2455,20 @@ sparsity pattern** as the original.
 `factor!(f, SparseFactorizationLUUnpivoted)`. Requires macOS 15.5+.
 `Float32`/`Float64`/`ComplexF32`/`ComplexF64`. Returns `f`.
 
+The update overwrites the numeric factors in place, so `f` holds its result even if
+it fails: like [`refactor!`](@ref), it then throws, unless `check = false`, and
+`issuccess` tells the outcome.
+
 Distinct from [`refactor!`](@ref), which recomputes the entire numeric
 factorization.
 """
 function update_partial_lu!(f::AAFactorization{T},
         updated::AbstractVector{<:Tuple{Integer,Integer}},
-        A_new::AASparseMatrix{T}) where {T<:vTypes}
+        A_new::AASparseMatrix{T}; check::Bool = true) where {T<:vTypes}
     fac = f._factorization
     fac.status == SparseStatusOk || throw(ArgumentError(
-        "update_partial_lu! requires a completed factorization; call factor! first"))
+        "update_partial_lu! requires a successful factorization; call factor! first, or " *
+        "refactor! after a failed one"))
     t = fac.symbolicFactorization.type
     t in (SparseFactorizationLUUnpivoted, SparseFactorizationLUSPP, SparseFactorizationLUTPP) ||
         throw(ArgumentError("update_partial_lu! requires a pivotless LU factorization " *
@@ -2368,9 +2486,12 @@ function update_partial_lu!(f::AAFactorization{T},
         _update_partial_lu!(fref, idx, A_new.matrix)
     end
     newfac = fref[]
-    _libsparse_throw(newfac.status, "update_partial_lu")
+    message = _take_reported_error()
+    # the numeric factors were updated in place, so f holds the result even if it failed
     f._factorization = newfac
     f.matrixObj = A_new
+    # an argument error throws even with check = false
+    (check || !_numerical_failure(newfac)) && _throw_failure(newfac, "update_partial_lu", message)
     return f
 end
 
@@ -2407,7 +2528,8 @@ must already be factored. `Float32`/`Float64`/`ComplexF32`/`ComplexF64`.
 """
 function numeric_options(f::AAFactorization{T}) where {T<:vTypes}
     f._factorization.status == SparseStatusOk || throw(ArgumentError(
-        "numeric_options requires a completed factorization; call factor! first"))
+        "numeric_options requires a successful factorization; call factor! first, or " *
+        "refactor! after a failed one"))
     return _numeric_options(f._factorization)
 end
 
@@ -2419,7 +2541,8 @@ for the completed factorization `f`.
 """
 function symbolic_options(f::AAFactorization{T}) where {T<:vTypes}
     f._factorization.status == SparseStatusOk || throw(ArgumentError(
-        "symbolic_options requires a completed factorization; call factor! first"))
+        "symbolic_options requires a successful factorization; call factor! first, or " *
+        "refactor! after a failed one"))
     symb = Ref(f._factorization.symbolicFactorization)
     GC.@preserve symb begin
         return _from_raw(LibAccelerate._SparseGetOptionsFromSymbolicFactor(
@@ -2469,8 +2592,8 @@ are `LinearAlgebra`'s functions, and AppleAccelerate only adds methods to them f
 its own `AASparseMatrix`, never for `SparseMatrixCSC` (that would override
 SuiteSparse session-wide).
 
-The keyword `options` (`order`, `scaling`, `pivot_tolerance`, `zero_tolerance`) are
-those of [`factor!`](@ref).
+The keyword `options` (`order`, `scaling`, `pivot_tolerance`, `zero_tolerance`, and
+`check`) are those of [`factor!`](@ref).
 """
 function factor(A::AASparseMatrix, kind::Union{Symbol,SparseFactorization_t} = :auto; options...)
     f = AAFactorization(A)
@@ -2560,7 +2683,8 @@ sensitive to the pivoting and zero tolerances.
 function inertia(f::AAFactorization{T}) where {T<:vTypes}
     fac = f._factorization
     fac.status == SparseStatusOk || throw(ArgumentError(
-        "inertia requires a completed factorization; call factor! first"))
+        "inertia requires a successful factorization; call factor! first, or " *
+        "refactor! after a failed one"))
     t = fac.symbolicFactorization.type
     # libSparse rejects every other kind through its reportError callback; check
     # the *resolved* type up front (default LDLT resolves to LDLTTPP).
