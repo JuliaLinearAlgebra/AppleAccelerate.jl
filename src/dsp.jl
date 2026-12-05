@@ -17,18 +17,18 @@
 # setup creators ARE migrated, converting the generated `FFTSetup` pointer result back
 # to the `Ptr{Cvoid}` field type.)
 
-# Each setup type below owns a vDSP handle and frees it in its finalizer. Its destroy
-# function, which may also be called by hand, sets the handle to C_NULL and does nothing
-# when it already is, so the handle is freed only once.
+# Each setup type below owns a vDSP handle and frees it in its finalizer. Its public
+# destroy function calls `finalize`, which runs the finalizer at once and unregisters it,
+# so the handle is freed only once.
 
 mutable struct DFTSetup{T}
-    setup::Ptr{Cvoid}
+    const setup::Ptr{Cvoid}
     const direction::Int
     const length::Int   # vDSP_DFT_Execute and vDSP_DCT_Execute transform exactly this many points
 
     function DFTSetup(T::DataType, setup::Ptr{Cvoid}, direction::Int, length::Int)
         dftsetup = new{T}(setup, direction, length)
-        finalizer(plan_destroy, dftsetup)
+        finalizer(_destroy_dftsetup, dftsetup)
         dftsetup
     end
 end
@@ -37,12 +37,12 @@ end
     "input length $n does not match setup length $(setup.length)"))
 
 mutable struct Biquad{T}
-    setup::Ptr{Cvoid}
+    const setup::Ptr{Cvoid}
     const sections::Int
 
     function Biquad(T::DataType, setup::Ptr{Cvoid}, sections::Int)
         biquadsetup = new{T}(setup, sections)
-        finalizer(biquaddestroy, biquadsetup)
+        finalizer(_destroy_biquad, biquadsetup)
         biquadsetup
     end
 end
@@ -194,11 +194,8 @@ for (T, suff, Dsuff) in ((Float64, "D", "D"), (Float32, "", ""))
     end
 
     @eval begin
-        function biquaddestroy(biquad::Biquad{$T})
-            biquad.setup == C_NULL && return
+        function _destroy_biquad(biquad::Biquad{$T})
             LibAccelerate.$(Symbol(string("vDSP_biquad_DestroySetup", Dsuff)))(biquad.setup)
-            biquad.setup = C_NULL
-            return
         end
     end
 end
@@ -228,22 +225,22 @@ biquad
 """
     biquaddestroy(bq::Biquad{T})
 
-Free resources associated with a biquad setup. Called automatically by the finalizer;
+Free resources associated with a biquad setup. Its finalizer does this automatically;
 destroying a setup that is already destroyed does nothing.
 Wraps [`vDSP_biquad_DestroySetup`](https://developer.apple.com/documentation/accelerate/vdsp_biquad_destroysetup).
 """
-biquaddestroy
+biquaddestroy(biquad::Biquad) = finalize(biquad)
 
 ## == Multi-channel Biquadratic/IIR filtering
 
 mutable struct BiquadMulti{T}
-    setup::Ptr{Cvoid}
+    const setup::Ptr{Cvoid}
     const channels::Int
     const sections::Int
 
     function BiquadMulti(T::DataType, setup::Ptr{Cvoid}, channels::Int, sections::Int)
         obj = new{T}(setup, channels, sections)
-        finalizer(biquadm_destroy, obj)
+        finalizer(_destroy_biquadm, obj)
         obj
     end
 end
@@ -286,14 +283,13 @@ for (T, suff, Dsuff) in ((Float32, "", ""), (Float64, "D", "D"))
             return Y
         end
 
-        function biquadm_destroy(setup::BiquadMulti{$T})
-            setup.setup == C_NULL && return
+        function _destroy_biquadm(setup::BiquadMulti{$T})
             LibAccelerate.$(Symbol(string("vDSP_biquadm_DestroySetup", Dsuff)))(setup.setup)
-            setup.setup = C_NULL
-            return
         end
     end
 end
+
+biquadm_destroy(setup::BiquadMulti) = finalize(setup)
 
 # Convenience: default to Float32
 biquadm_create(coefficients::StridedVector{Float64}, channels::Int, sections::Int) =
@@ -800,23 +796,14 @@ idct(::StridedVector{Float64}) = _dct_no_float64()
 """
     plan_destroy(setup::DFTSetup)
 
-Destroy a DCT/DFT setup object, freeing its resources. Called automatically by the
-finalizer; destroying a setup that is already destroyed does nothing.
+Destroy a DCT/DFT setup object, freeing its resources. Its finalizer does this
+automatically; destroying a setup that is already destroyed does nothing.
 Wraps [`vDSP_DFT_DestroySetup`](https://developer.apple.com/documentation/accelerate/vdsp_dft_destroysetup).
 """
-function plan_destroy(setup::DFTSetup{Float32})
-    setup.setup == C_NULL && return
-    LibAccelerate.vDSP_DFT_DestroySetup(setup.setup)
-    setup.setup = C_NULL
-    return
-end
+plan_destroy(setup::DFTSetup) = finalize(setup)
 
-function plan_destroy(setup::DFTSetup{Float64})
-    setup.setup == C_NULL && return
-    LibAccelerate.vDSP_DFT_DestroySetupD(setup.setup)
-    setup.setup = C_NULL
-    return
-end
+_destroy_dftsetup(setup::DFTSetup{Float32}) = LibAccelerate.vDSP_DFT_DestroySetup(setup.setup)
+_destroy_dftsetup(setup::DFTSetup{Float64}) = LibAccelerate.vDSP_DFT_DestroySetupD(setup.setup)
 
 # --- Complex DFT (non-power-of-2 support) ---
 
@@ -929,7 +916,7 @@ function idft(X::StridedVector{Complex{T}}) where {T<:Union{Float32,Float64}}
 end
 
 mutable struct FFTSetup{T}
-    plan::Ptr{Cvoid}
+    const plan::Ptr{Cvoid}
     const log2n::Int   # the setup serves radix-2 transforms of up to 2^log2n points
 
     # Raw constructor: create a setup directly from a base-2 exponent and radix
@@ -939,14 +926,14 @@ mutable struct FFTSetup{T}
         plan = Ptr{Cvoid}(LibAccelerate.vDSP_create_fftsetupD(log2n, radix))
         plan == C_NULL && error("vDSP_create_fftsetupD failed (log2n=$log2n, radix=$radix)")
         setup = new{Float64}(plan, log2n)
-        finalizer(destroy_fftsetup, setup)
+        finalizer(_destroy_fftsetup, setup)
         setup
     end
     function FFTSetup{Float32}(::Val{:raw}, log2n::Integer, radix::Integer)
         plan = Ptr{Cvoid}(LibAccelerate.vDSP_create_fftsetup(log2n, radix))
         plan == C_NULL && error("vDSP_create_fftsetup failed (log2n=$log2n, radix=$radix)")
         setup = new{Float32}(plan, log2n)
-        finalizer(destroy_fftsetup, setup)
+        finalizer(_destroy_fftsetup, setup)
         setup
     end
 end
@@ -991,19 +978,10 @@ function plan_fft(x::StridedMatrix{Complex{T}}) where T <: Union{Float32, Float6
     FFTSetup{T}(max(nrows, ncols))
 end
 
-function destroy_fftsetup(setup::FFTSetup{Float64})
-    setup.plan == C_NULL && return
-    LibAccelerate.vDSP_destroy_fftsetupD(setup.plan)
-    setup.plan = C_NULL
-    return
-end
+destroy_fftsetup(setup::FFTSetup) = finalize(setup)
 
-function destroy_fftsetup(setup::FFTSetup{Float32})
-    setup.plan == C_NULL && return
-    LibAccelerate.vDSP_destroy_fftsetup(setup.plan)
-    setup.plan = C_NULL
-    return
-end
+_destroy_fftsetup(setup::FFTSetup{Float64}) = LibAccelerate.vDSP_destroy_fftsetupD(setup.plan)
+_destroy_fftsetup(setup::FFTSetup{Float32}) = LibAccelerate.vDSP_destroy_fftsetup(setup.plan)
 
 # --- Global setup caches for the convenience (no-plan) API ---
 #
