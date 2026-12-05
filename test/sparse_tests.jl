@@ -1735,5 +1735,15 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test h._numeric_options.pivotTolerance != 0.3
         # an infinite zero tolerance makes every pivot zero
         @test_throws ArgumentError AA.factor(L, :ldlt; zero_tolerance = Inf)
+        # a transpose and an adjoint are different matrices; a SparseMatrixCSC is read
+        # through the view of the factored matrix
+        S = sparse(ComplexF64[4 1im 0; 2 5 1; 0 1im 6]); bc = complex(b[1:3])
+        q = AA.factor(adjoint(AASparseMatrix(S)), :qr)
+        @test_throws ArgumentError AA.refactor!(q, transpose(AASparseMatrix(2S)))
+        @test_throws "adjoint" AA.refactor!(q, AASparseMatrix(2S))
+        AA.refactor!(q, adjoint(AASparseMatrix(2S)))
+        @test 2 * Matrix(S)' * AA.solve(q, bc) ≈ bc
+        AA.refactor!(q, 3S)
+        @test 3 * Matrix(S)' * AA.solve(q, bc) ≈ bc
     end
 end

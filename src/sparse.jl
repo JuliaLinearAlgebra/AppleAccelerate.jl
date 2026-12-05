@@ -1287,14 +1287,24 @@ end
 function _storage(A::AASparseMatrix{T}) where T
     att = A.matrix.structure.attributes
     kind = att & (T <: Complex ? ATT_KIND_MASK_COMPLEX : ATT_KIND_MASK)
-    kind == ATT_ORDINARY && return (kind, att_type(0), att & ATT_TRANSPOSE)
-    return (kind, att & ATT_TRIANGLE_MASK, att & ATT_TRANSPOSE)
+    tri = kind == ATT_ORDINARY ? att_type(0) : att & ATT_TRIANGLE_MASK
+    return (kind, tri, _view(A))
 end
+# :transpose or :adjoint for a view made by transpose or adjoint, else :none (libSparse
+# reads the conjugate-transpose bit alone as the matrix itself)
+function _view(A::AASparseMatrix{T}) where T
+    att = A.matrix.structure.attributes
+    (att & ATT_TRANSPOSE) == 0 && return :none
+    return T <: Complex && (att & ATT_CONJUGATE_TRANSPOSE) != 0 ? :adjoint : :transpose
+end
+_with_view(A::AASparseMatrix, view::Symbol) =
+    view === :transpose ? transpose(A) : view === :adjoint ? adjoint(A) : A
 function _storage_string(A::AASparseMatrix)
-    kind, tri, _ = _storage(A)
-    kind == ATT_ORDINARY && return "ordinary (both triangles)"
-    name = kind == ATT_SYMMETRIC ? "symmetric" : kind == ATT_HERMITIAN ? "Hermitian" : "triangular"
-    return "$name, $(tri == ATT_LOWER_TRIANGLE ? "lower" : "upper") triangle"
+    kind, tri, view = _storage(A)
+    name = kind == ATT_ORDINARY ? "ordinary (both triangles)" :
+        "$(kind == ATT_SYMMETRIC ? "symmetric" : kind == ATT_HERMITIAN ? "Hermitian" : "triangular"), " *
+        "$(tri == ATT_LOWER_TRIANGLE ? "lower" : "upper") triangle"
+    return view === :none ? name : "the $view of an $name matrix"
 end
 
 # The options of `f` updated with the keywords given (`nothing` keeps the stored value).
@@ -1603,9 +1613,11 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     return aa_fact
 end
 
-# any index type, and any element type, converted to that of the factorization
+# any index type, and any element type, converted to that of the factorization; read
+# through the same transpose or adjoint as the factored matrix
 refactor!(aa_fact::AAFactorization{T}, A::SparseMatrixCSC; options...) where T<:vTypes =
-    refactor!(aa_fact, AASparseMatrix(eltype(A) === T ? A : SparseMatrixCSC{T}(A)); options...)
+    refactor!(aa_fact, _with_view(AASparseMatrix(eltype(A) === T ? A : SparseMatrixCSC{T}(A)),
+                                  _view(aa_fact.matrixObj)); options...)
 
 # LinearAlgebra-style spellings of `refactor!`, matching how SparseArrays exposes
 # symbolic-factorization reuse (`lu!(F, A)` for UMFPACK, `cholesky!(F, A)` /
