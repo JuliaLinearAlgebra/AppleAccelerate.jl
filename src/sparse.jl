@@ -937,6 +937,8 @@ function AASparseMatrix(sparseM::SparseMatrixCSC{Tv, Ti},
     return AASparseMatrix(SparseMatrixCSC{_aa_eltype(Tv), Ti}(sparseM), attributes)
 end
 
+const _SymmetricCSC = Union{Symmetric{<:Number, <:SparseMatrixCSC}, Hermitian{<:Number, <:SparseMatrixCSC}}
+
 """
     AASparseMatrix(S::Symmetric{<:Number, <:SparseMatrixCSC})
     AASparseMatrix(H::Hermitian{<:Number, <:SparseMatrixCSC})
@@ -951,8 +953,7 @@ This is how to get symmetric storage, which Cholesky and LDLᵀ factorizations n
 `AASparseMatrix(::SparseMatrixCSC)` stores the matrix as it is. The matrix is not
 tested for symmetry, so the lower triangle of a symmetric matrix can be wrapped as is.
 """
-function AASparseMatrix(S::Union{Symmetric{<:Number, <:SparseMatrixCSC},
-                                  Hermitian{<:Number, <:SparseMatrixCSC}})
+function AASparseMatrix(S::_SymmetricCSC)
     P = parent(S)
     Tv = _aa_eltype(eltype(P))
     # the stored triangle, copied once into the libSparse element and index types
@@ -1179,14 +1180,16 @@ end
 
 @doc """Factorization object.
 
-Create via `f = AAFactorization(A::SparseMatrixCSC{T, Int64})`. Calls to `solve`,
-`ldiv`, and their in-place versions require explicitly passing in the
-factorization object as the first argument. On construction, the struct stores a
-placeholder yet-to-be-factored object: the factorization is computed upon the first call
-to `solve`, or by explicitly calling `factor!`. If the matrix is stored as symmetric
-(Hermitian), it defaults to a Cholesky factorization; otherwise, to LU for a square
-matrix (macOS 15.5+) and QR for others. `AAFactorization(::SparseMatrixCSC)` stores a
-Hermitian (or real symmetric) matrix so, as [`factor`](@ref) does.
+Create via `f = AAFactorization(A)` for an [`AASparseMatrix`](@ref), a
+`SparseMatrixCSC` (any index and element type) or a `Symmetric`/`Hermitian` wrapper of
+one, or through [`factor`](@ref). On construction, it holds a placeholder
+yet-to-be-factored object: the factorization is computed upon the first call to
+`solve`, `\\` or `ldiv!`, or by explicitly calling [`factor!`](@ref). By default, a
+matrix stored as one triangle of a Hermitian (or real symmetric) matrix gets a
+Cholesky factorization, one of a complex symmetric matrix LDLᵀ; otherwise LU for a
+square matrix (macOS 15.5+) and QR for others. Like [`factor`](@ref),
+`AAFactorization(S::SparseMatrixCSC)` tests the values, and stores a Hermitian (or
+real symmetric) `S` as its lower triangle.
 """
 mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
     matrixObj::AASparseMatrix{T}
@@ -1210,6 +1213,7 @@ LinearAlgebra.factorize(A::AASparseMatrix{T}) where T<:vTypes = AAFactorization(
 
 # julia's LinearAlgebra module doesn't provide similar constructors.
 AAFactorization(M::SparseMatrixCSC) = AAFactorization(_detect_structure(M, SparseFactorizationTBD))
+AAFactorization(M::_SymmetricCSC) = AAFactorization(AASparseMatrix(M))
 
 # The `AASparseMatrix` that the `SparseMatrixCSC` conveniences (`factor`, `solve`,
 # `AAFactorization`, `refactor!`) factor with `kind`: like `factorize`, they test the
@@ -1261,12 +1265,20 @@ end
 # libSparse's LU and CholeskyAtA factorizations do not read a symmetric (Hermitian)
 # matrix stored as one triangle: they factor the stored triangle only, and give wrong
 # solutions. Such storage comes only from `Symmetric`/`Hermitian` or the attributes.
+# Conversely, Cholesky and LDLᵀ read only such storage.
 function _check_storage(kind::SparseFactorization_t, A::AASparseMatrix)
-    (_refactor_family(kind) == :LU || kind == SparseFactorizationCholeskyAtA) || return
-    (issymmetric(A) || ishermitian(A)) && throw(ArgumentError(
-        "$kind does not support a symmetric or Hermitian matrix stored as one triangle; " *
-        "use a Cholesky, LDLᵀ or QR factorization, or store both triangles, e.g. " *
-        "AASparseMatrix(S) instead of AASparseMatrix(Symmetric(S))"))
+    one_triangle = issymmetric(A) || ishermitian(A)
+    if _refactor_family(kind) == :LU || kind == SparseFactorizationCholeskyAtA
+        one_triangle && throw(ArgumentError(
+            "$kind does not support a symmetric or Hermitian matrix stored as one triangle; " *
+            "use a Cholesky, LDLᵀ or QR factorization, or store both triangles, e.g. " *
+            "AASparseMatrix(S) instead of AASparseMatrix(Symmetric(S))"))
+    elseif _refactor_family(kind) == :Symmetric && kind != SparseFactorizationTBD
+        one_triangle || throw(ArgumentError(
+            "$kind needs a symmetric or Hermitian matrix stored as one triangle: wrap it, " *
+            "e.g. AASparseMatrix(Symmetric(S, :L)) or AASparseMatrix(Hermitian(S, :L)), " *
+            "or pass the SparseMatrixCSC to factor, which tests the values"))
+    end
     return
 end
 
@@ -1320,8 +1332,10 @@ end
 Explicitly compute the factorization. If `type` is not specified, the default
 is chosen from the matrix's kind attribute:
 
-  - Hermitian (real symmetric or complex Hermitian) → Cholesky
-  - square, non-Hermitian → LU (macOS 15.5+; falls back to QR on older systems)
+  - stored as one triangle of a Hermitian (real symmetric or complex Hermitian)
+    matrix → Cholesky
+  - stored as one triangle of a complex symmetric matrix → LDLᵀ
+  - otherwise square → LU (macOS 15.5+; falls back to QR on older systems)
   - rectangular → QR
 
 Called automatically by [`solve`](@ref) if the factorization has not yet been
@@ -1525,6 +1539,13 @@ end
 function refactor!(aa_fact::AAFactorization{T}, A::SparseMatrixCSC{T, Int64}) where T<:vTypes
     old = aa_fact.matrixObj
     uplo = (old.matrix.structure.attributes & ATT_TRIANGLE_MASK) == ATT_UPPER_TRIANGLE ? :U : :L
+    # only one triangle is read: test the values, as factor does
+    ishermitian(old) && T <: Complex && !ishermitian(A) && throw(ArgumentError(
+        "the factorization holds a Hermitian matrix stored as one triangle, but A is " *
+        "not Hermitian"))
+    issymmetric(old) && !(T <: Complex && ishermitian(old)) && !issymmetric(A) && throw(ArgumentError(
+        "the factorization holds a symmetric matrix stored as one triangle, but A is " *
+        "not symmetric"))
     B = ishermitian(old) && T <: Complex ? AASparseMatrix(Hermitian(A, uplo)) :
         issymmetric(old)                 ? AASparseMatrix(Symmetric(A, uplo)) :
                                            AASparseMatrix(A)
@@ -1911,6 +1932,12 @@ function solve(A::AASparseMatrix{T}, b::StridedVecOrMat{T};
     end
     _check_iter_status(status)
     return b isa AbstractVector ? vec(X) : X
+end
+
+function solve(A::_SymmetricCSC, b::AbstractVecOrMat{<:Number}; kw...)
+    M = AASparseMatrix(A)
+    T = eltype(M)
+    return solve(M, b isa StridedVecOrMat{T} ? b : Array{T}(b); kw...)
 end
 
 function solve(A::SparseMatrixCSC{Tv,Ti}, b::AbstractVecOrMat{<:Number}; kw...) where {Tv<:Number, Ti<:Integer}
@@ -2339,8 +2366,8 @@ Hermitian (or real symmetric) matrix as its lower triangle, as
 stored, and so is a `Symmetric` or `Hermitian` wrapper of a `SparseMatrixCSC`: as one
 triangle, without testing the values (see [`AASparseMatrix`](@ref)).
 
-`kind` is `:auto` (Cholesky if Hermitian, else LU if square on macOS 15.5+, else
-QR), `:cholesky`, `:ldlt`, `:lu` (macOS 15.5+), `:qr`, or any
+`kind` is `:auto` (Cholesky if Hermitian, LDLᵀ for a complex symmetric matrix stored
+as one triangle, else LU if square on macOS 15.5+, else QR), `:cholesky`, `:ldlt`, `:lu` (macOS 15.5+), `:qr`, or any
 `SparseFactorization_t` constant (e.g. `SparseFactorizationLDLTSBK`).
 
 This is the `SparseMatrixCSC` entry point on purpose: `lu`/`cholesky`/`qr`/`ldlt`
@@ -2358,8 +2385,8 @@ function factor(A::SparseMatrixCSC, kind::Union{Symbol,SparseFactorization_t} = 
     S = eltype(A) === T ? A : SparseMatrixCSC{T}(A)
     return factor(_detect_structure(S, _factor_kind(kind)), kind)
 end
-factor(A::Union{Symmetric{<:Number, <:SparseMatrixCSC}, Hermitian{<:Number, <:SparseMatrixCSC}},
-       kind::Union{Symbol,SparseFactorization_t} = :auto) = factor(AASparseMatrix(A), kind)
+factor(A::_SymmetricCSC, kind::Union{Symbol,SparseFactorization_t} = :auto) =
+    factor(AASparseMatrix(A), kind)
 
 # ============================================================
 # In-place multiply (`mul!`) on AASparseMatrix

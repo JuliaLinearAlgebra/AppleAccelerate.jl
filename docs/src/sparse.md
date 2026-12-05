@@ -27,10 +27,11 @@ AppleAccelerate.inertia(g)                          # pivot signs of the LDLᵀ
 
 `factor(S)` picks Cholesky for a Hermitian matrix, LU for a square one (macOS
 15.5+) and QR otherwise. Like `factorize`, `factor` and `solve` test a
-`SparseMatrixCSC` for symmetry, and for Cholesky and LDLᵀ store a symmetric
-(Hermitian) one as its lower triangle. `factor` also takes a `Symmetric` or
-`Hermitian` wrapper, e.g. `factor(Symmetric(L, :L), :ldlt)` for the lower triangle
-`L` of a symmetric matrix, stored as that triangle without testing the values. Element types other than `Float32`/`Float64`/`ComplexF32`/
+`SparseMatrixCSC` for symmetry (but not for triangular structure), and for Cholesky
+and LDLᵀ store a symmetric (Hermitian) one as its lower triangle. They also take a
+`Symmetric` or `Hermitian` wrapper, e.g. `factor(Symmetric(L, :L), :ldlt)` for the
+lower triangle `L` of a symmetric matrix, stored as that triangle without testing
+the values. Element types other than `Float32`/`Float64`/`ComplexF32`/
 `ComplexF64` are converted to `Float64`/`ComplexF64`, and `solve` promotes the
 matrix and right-hand side to a common type.
 
@@ -106,7 +107,12 @@ nothing # hide
 !!! compat "AppleAccelerate 0.9"
     Until 0.9, `AASparseMatrix(::SparseMatrixCSC)` tested the matrix and stored a
     symmetric (Hermitian) one as its lower triangle, and tagged a triangular one.
-    Wrap it in `Symmetric` or `Hermitian` instead.
+    Wrap it in `Symmetric` or `Hermitian` instead. For a symmetric `S`, this means
+    that `factor(AASparseMatrix(S))` now picks LU rather than Cholesky,
+    `cholesky`/`ldlt` of `AASparseMatrix(S)` throw, and
+    `issymmetric(AASparseMatrix(S))` is `false`; `factor(S)` and `solve(S, b)` on the
+    `SparseMatrixCSC` still test the values. LU and `CholeskyAtA` now throw on a
+    matrix stored as one triangle, which they solved wrongly.
 
 ### Matrix operations
 
