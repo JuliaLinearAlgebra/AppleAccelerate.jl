@@ -1778,6 +1778,7 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test !issuccess(f)
         # every way of using it throws
         @test_throws ErrorException AA.solve(f, b)
+        @test_throws "issuccess(f) is false" AA.solve(f, b)
         @test_throws ErrorException AA.solve!(f, copy(b))
         @test_throws ErrorException f \ b
         @test_throws ErrorException ldiv!(f, copy(b))

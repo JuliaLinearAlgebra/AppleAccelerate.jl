@@ -1429,7 +1429,7 @@ function factor!(aa_fact::AAFactorization{T},
             "not apply; pass the numeric options to refactor! instead"))
         # a factorization kept after a failure (check = false) is not recomputed either;
         # the solves call factor!, so this is also what makes them throw on one
-        check && _libsparse_throw(aa_fact._factorization.status, "factor")
+        check && _libsparse_throw(aa_fact._factorization.status, "kept")
     end
     if aa_fact._factorization.status == SparseYetToBeFactored
         sfopts = _symbolic_options_with(aa_fact, order)
@@ -1499,6 +1499,10 @@ function _libsparse_throw(status::SparseStatus_t, op::AbstractString)
         throw(ArgumentError("libSparse $(op) failed: parameter error " *
             "(possibly: matrix lacks the properties required by this factorization, " *
             "or factorization is unavailable on this macOS version)"))
+    # a factorization kept with check = false, used by factor! or a solve
+    op == "kept" &&
+        error("cannot solve with a failed factorization (issuccess(f) is false); " *
+              "refactorize it with new values through refactor! first")
     status == SparseStatusFailed &&
         error("libSparse $(op) failed (check that the matrix has the correct " *
               "properties for this factorization)")
@@ -1601,7 +1605,9 @@ also reuses the ordering and analysis, but allocates new factor storage).
 `f` must already hold a completed factorization (call [`factor!`](@ref) or
 [`solve`](@ref) at least once first); otherwise an `ArgumentError` is thrown. The
 last numeric factorization may have failed (with `check = false`): its symbolic
-factorization is reused. If the refactorization fails, `refactor!` throws, unless
+factorization is reused (except with `SparseScalingHungarianScalingAndOrdering`,
+which libSparse applies only when it also builds the symbolic factorization: build a
+new one with [`factor`](@ref)). If the refactorization fails, `refactor!` throws, unless
 `check = false`, and `issuccess` tells the outcome.
 The factorization object `f` is mutated in place and returned. After
 `refactor!`, `f` references `A`'s data, so keep `A` alive as long as `f` is used.
@@ -1668,9 +1674,12 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         # libSparse applies this scaling only in a combined symbolic and numeric
         # factorization, and reports an error otherwise
         stored.scalingMethod == SparseScalingHungarianScalingAndOrdering && throw(ArgumentError(
+            issuccess(aa_fact) ?
             "a factorization that uses SparseScalingHungarianScalingAndOrdering can only " *
             "be refactorized with its options unchanged; build a new factorization with " *
-            "factor to change them"))
+            "factor to change them" :
+            "a failed factorization that uses SparseScalingHungarianScalingAndOrdering " *
+            "cannot be refactorized; build a new factorization with factor"))
         old_fact = aa_fact._factorization
         # libSparse reports argument errors through the reportError callback, which
         # throws, so a call that returns has computed new numeric factors, possibly failed
