@@ -4,6 +4,39 @@ using LinearAlgebra
 
 import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refactor!, solve, solve!
 
+# Solve with `f` from `ntasks` concurrent tasks, alternating the default and the
+# workspace solves; whether every solution is right. (A function, so that the tasks are
+# not compiled as part of the test set.)
+function concurrent_solves_ok(f, D, ntasks)
+    n = size(D, 1)
+    ok = fill(false, ntasks)
+    @sync for k in 1:ntasks
+        Threads.@spawn begin
+            b = rand(n)
+            x = isodd(k) ? AppleAccelerate.solve(f, b) :
+                AppleAccelerate.solve!(f, b, zeros(n),
+                    Vector{UInt8}(undef, AppleAccelerate.solve_workspace_size(f, 1)))
+            ok[k] = D * x ≈ b
+        end
+    end
+    return all(ok)
+end
+
+# Apply the subfactor `S` of `f` from `ntasks` concurrent tasks, mixed with solves with
+# `f`; whether every product and solve is right.
+function concurrent_subfactor_ok(S, f, ntasks)
+    x = rand(size(S._parent.matrixObj, 2))
+    y, z = S * x, S \ x
+    ok = fill(false, ntasks)
+    @sync for k in 1:ntasks
+        Threads.@spawn begin
+            ok[k] = S * x ≈ y && S \ x ≈ z
+            isodd(k) && f \ x
+        end
+    end
+    return all(ok)
+end
+
 @testset "Sparse Linear Algebra" begin
     # sparse.jl keeps field-typed, element-type-parametric mirrors of the libSparse
     # structs that contain the `SparseAttributes_t` bitfield (Clang.jl can only emit
@@ -1970,5 +2003,164 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         nonzeros(A) .*= 2
         AA.refactor!(f)
         @test 2 * Matrix(H) * AA.solve(f, b) ≈ b rtol = tol
+    end
+
+    something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"15.5" &&
+    @testset "views that need a conjugation" begin
+        AA = AppleAccelerate
+        Random.seed!(5)
+        n = 12
+        A = sparse(sprandn(ComplexF64, n, n, 0.3) + 10I)
+        H = A + A' + 40I
+        C = A + transpose(A) + 40I
+        M, HM, CM = AASparseMatrix(A), AASparseMatrix(tril(H), AA.ATT_HERMITIAN | AA.ATT_LOWER_TRIANGLE), AASparseMatrix(tril(C), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE)
+        b = rand(ComplexF64, n)
+        # libSparse would solve with the conjugate matrix: rejected
+        for (X, kinds) in ((adjoint(M), (:lu, AA.SparseFactorizationLUTPP)),
+                           (transpose(M), (:qr, AA.SparseFactorizationCholeskyAtA)),
+                           (transpose(HM), (:cholesky, :ldlt, :qr)),
+                           (adjoint(CM), (:ldlt,))), k in kinds
+            @test_throws "without its conjugation" AA.factor(X, k)
+        end
+        # the views that libSparse factors correctly are still accepted
+        for (X, D, kinds) in ((transpose(M), transpose(Matrix(A)), (:lu,)),
+                              (adjoint(M), adjoint(Matrix(A)), (:qr,)),
+                              (adjoint(HM), Matrix(H), (:cholesky, :ldlt))), k in kinds
+            @test D * (AA.factor(X, k) \ b) ≈ b
+        end
+        # (libSparse factors a complex symmetric matrix that is not Hermitian on macOS 26+)
+        AppleAccelerate.get_macos_version() >= v"26" &&
+            @test Matrix(C) * (AA.factor(transpose(CM), :ldlt) \ b) ≈ b
+        # CholeskyAtA of adjoint(A) solves (Aᴴ)ᴴ Aᴴ x = A Aᴴ x = b
+        G = Matrix(A) * Matrix(A)'
+        @test G * AA.solve(AA.factor(adjoint(M), AA.SparseFactorizationCholeskyAtA), b) ≈ b
+    end
+
+    @testset "LU of a transpose: several right-hand sides $T" for T in (Float64, ComplexF64)
+        AA = AppleAccelerate
+        T <: Complex && something(AA.get_macos_version(), v"0.0.0") < v"15.5" && continue
+        Random.seed!(7)
+        n = 12
+        A = sparse(sprandn(T, n, n, 0.3) + 10I)
+        B = rand(T, n, 3)
+        for k in (:lu, AA.SparseFactorizationLUUnpivoted, AA.SparseFactorizationLUSPP,
+                  AA.SparseFactorizationLUTPP)
+            f = AA.factor(transpose(AASparseMatrix(A)), k)
+            At = transpose(Matrix(A))
+            @test At * (f \ B) ≈ B
+            @test At * AA.solve(f, B) ≈ B
+            @test At * AA.solve!(f, copy(B)) ≈ B
+            @test At * ldiv!(similar(B), f, B) ≈ B
+            ws = Vector{UInt8}(undef, AA.solve_workspace_size(f, 3))
+            @test At * AA.solve!(f, B, similar(B), ws) ≈ B
+            @test At * AA.solve!(f, copy(B), ws) ≈ B
+        end
+    end
+
+    @testset "rectangular solves and CholeskyAtA" begin
+        AA = AppleAccelerate
+        Random.seed!(11)
+        W = sprandn(4, 7, 0.6) + sparse(1:4, 1:4, 5.0, 4, 7)          # wide
+        Tl = sprandn(9, 5, 0.6) + sparse(1:5, 1:5, 5.0, 9, 5)         # tall
+        # f \ b works wherever solve does
+        q = AA.factor(W, :qr)
+        bw = rand(4)
+        @test Matrix(W) * (q \ bw) ≈ bw
+        @test q \ bw ≈ AA.solve(q, bw)
+        qt = AA.factor(Tl, :qr)
+        Bt = rand(9, 2)
+        @test qt \ Bt ≈ Matrix(Tl) \ Bt
+        # CholeskyAtA solves AᵀA x = b, with b of length size(A, 2)
+        c = AA.factor(Tl, AA.SparseFactorizationCholeskyAtA)
+        G = Matrix(Tl)' * Matrix(Tl)
+        b5, B5 = rand(5), rand(5, 2)
+        @test G * AA.solve(c, b5) ≈ b5
+        @test G * (c \ B5) ≈ B5
+        @test G * ldiv!(zeros(5), c, b5) ≈ b5
+        ws = Vector{UInt8}(undef, AA.solve_workspace_size(c, 2))
+        @test G * AA.solve!(c, B5, zeros(5, 2), ws) ≈ B5
+        @test_throws DimensionMismatch AA.solve(c, rand(9))
+        # in place, as for the other factorizations of a rectangular matrix: a vector of
+        # max(size(A)...) elements, and no matrix
+        @test G * AA.solve!(c, [b5; zeros(4)])[1:5] ≈ b5
+        @test_throws ArgumentError AA.solve!(c, copy(B5))
+        @test_throws ArgumentError AA.solve!(c, copy(B5), ws)
+        # a square CholeskyAtA solves in place
+        S = sprandn(5, 5, 0.5) + 5I
+        cs = AA.factor(S, AA.SparseFactorizationCholeskyAtA)
+        GS = Matrix(S)' * Matrix(S)
+        @test GS * AA.solve!(cs, copy(B5)) ≈ B5
+        @test GS * AA.solve!(cs, copy(B5), Vector{UInt8}(undef, AA.solve_workspace_size(cs, 2))) ≈ B5
+    end
+
+    @testset "workspace solves need a computed factorization" begin
+        AA = AppleAccelerate
+        A = sparse(4.0I(5)) + sparse([1], [2], [1.0], 5, 5)
+        f = AAFactorization(A)
+        @test_throws ArgumentError AA.solve!(f, ones(5), zeros(5), UInt8[])
+        @test_throws ArgumentError AA.solve!(f, ones(5), UInt8[])
+        @test !issuccess(f)                                     # not computed by the call
+    end
+
+    @testset "concurrent QR solves" begin
+        AA = AppleAccelerate
+        Random.seed!(2)
+        n = 400
+        A = sprandn(n, n, 0.01) + 10I
+        # libSparse gives wrong results for concurrent solves with one QR factorization,
+        # so the wrapper serializes them
+        @test concurrent_solves_ok(AA.factor(A, :qr), Matrix(A), 32)
+        @test concurrent_solves_ok(AA.factor(A, :lu), Matrix(A), 32)
+        # its subfactors share its numeric factors, and its lock
+        q = AA.factor(A, :qr)
+        @test concurrent_subfactor_ok(AA.subfactor(q, AA.SparseSubfactorQ), q, 32)
+        @test concurrent_subfactor_ok(AA.subfactor(q, AA.SparseSubfactorR), q, 32)
+    end
+
+    @testset "orderings" begin
+        AA = AppleAccelerate
+        A = sprandn(30, 30, 0.1) + 10I
+        H = A + A' + 40I
+        b = ones(30)
+        # COLAMD orders the columns of AᵀA: libSparse crashes with it for the other kinds
+        @test Matrix(A) * (AA.factor(A, :qr; order = AA.SparseOrderCOLAMD) \ b) ≈ b
+        c = AA.factor(A, AA.SparseFactorizationCholeskyAtA; order = AA.SparseOrderCOLAMD)
+        @test Matrix(A)' * Matrix(A) * (c \ b) ≈ b
+        @test_throws "SparseOrderCOLAMD" AA.factor(A, :lu; order = AA.SparseOrderCOLAMD)
+        @test_throws ArgumentError AA.factor(A, AA.SparseFactorizationLUTPP; order = AA.SparseOrderCOLAMD)
+        @test_throws ArgumentError AA.factor(AASparseMatrix(tril(H), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE), :cholesky; order = AA.SparseOrderCOLAMD)
+        @test_throws ArgumentError AA.factor(AASparseMatrix(tril(H), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE), :ldlt; order = AA.SparseOrderCOLAMD)
+    end
+
+    # (libSparse factors a complex symmetric matrix that is not Hermitian on macOS 26+)
+    something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"26" &&
+    @testset "inertia of a complex symmetric matrix" begin
+        AA = AppleAccelerate
+        C = spdiagm(-1 => fill(1.0im, 5), 0 => fill(4.0 + 1im, 6), 1 => fill(1.0im, 5))
+        f = AA.factor(AASparseMatrix(tril(C), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE), :ldlt)
+        @test_throws "Hermitian" AA.inertia(f)
+        H = spdiagm(-1 => fill(1.0im, 5), 0 => fill(4.0 + 0im, 6), 1 => fill(-1.0im, 5))
+        @test AA.inertia(AA.factor(AASparseMatrix(tril(H), AA.ATT_HERMITIAN | AA.ATT_LOWER_TRIANGLE), :ldlt)) == (positive = 6, zero = 0, negative = 0)
+    end
+
+    something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"15.5" &&
+    @testset "update_partial_lu! guards" begin
+        AA = AppleAccelerate
+        n = 6
+        A = sparse(4.0I(n)) + sparse([1], [2], [1.0], n, n)
+        f = AA.factor(A, AA.SparseFactorizationLUUnpivoted)
+        # positions out of range, or not stored
+        @test_throws ArgumentError AA.update_partial_lu!(f, [(n + 5, 1)], AASparseMatrix(A))
+        @test_throws ArgumentError AA.update_partial_lu!(f, [(3, 1)], AASparseMatrix(A))
+        # another sparsity pattern
+        Ad = A + sparse([3], [1], [1.0], n, n)
+        @test_throws "sparsity pattern" AA.update_partial_lu!(f, [(1, 1)], AASparseMatrix(Ad))
+        # f was left as it was
+        b = rand(n)
+        @test Matrix(A) * AA.solve(f, b) ≈ b
+        # a valid update
+        A2 = copy(A); A2[1, 2] = 2.0
+        AA.update_partial_lu!(f, [(1, 2)], AASparseMatrix(A2))
+        @test Matrix(A2) * AA.solve(f, b) ≈ b
     end
 end

@@ -385,7 +385,10 @@ For repeated or concurrent solves that reuse a factorization, a `solve!` overloa
 takes a caller-owned scratch buffer sized with
 [`solve_workspace_size`](@ref AppleAccelerate.solve_workspace_size), avoiding the
 per-call internal allocation. Each concurrent thread must use its own workspace and
-its own solution buffer.
+its own solution buffer. The factorization must be computed first (with `factor!`),
+so that concurrent solves only read it. Concurrent solves with one QR factorization
+give wrong results in libSparse, so the wrapper serializes them (default and workspace
+solves alike); the other kinds solve concurrently.
 
 ```@example sparse
 import AppleAccelerate: AAFactorization, factor!, solve!, solve_workspace_size

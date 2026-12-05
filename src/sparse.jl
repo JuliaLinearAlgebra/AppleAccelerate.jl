@@ -1223,12 +1223,16 @@ mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
     _numeric_options::SparseNumericFactorOptions
     # scratch of the in-place refactor!, kept so that repeated calls do not allocate
     const _workspace::Vector{UInt8}
+    # serializes the solves of a QR factorization, which give wrong results when they run
+    # concurrently (see `_solving`)
+    const _solve_lock::ReentrantLock
 end
 
 # returns an AAFactorization containing A and a dummy "yet-to-be-factored" factorization.
 function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
     obj = AAFactorization(A, SparseOpaqueFactorization(T),
-                          SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T), UInt8[])
+                          SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T), UInt8[],
+                          ReentrantLock())
     return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
         _release(aa_fact._factorization)
@@ -1312,6 +1316,34 @@ for (T, suff, kind) in _REFACTOR_KINDS
         end
         return fact[]
     end
+end
+
+# Views of a complex matrix that libSparse factors without the conjugation they need, so
+# that it solves with the conjugate of the matrix: the LU factorizations read every view
+# as the transpose, QR and CholeskyAtA of ordinary storage read every view as the
+# adjoint, and the factorizations of one-triangle storage ignore the view.
+function _check_view(kind::SparseFactorization_t, A::AASparseMatrix{T}) where T
+    T <: Complex || return
+    view = _view(A)
+    view === :none && return
+    storage = _storage(A)[1]
+    wrong = storage == ATT_HERMITIAN ? view === :transpose :
+            storage == ATT_SYMMETRIC ? view === :adjoint :
+            _refactor_family(kind) == :LU ? view === :adjoint :
+            kind in (SparseFactorizationQR, SparseFactorizationCholeskyAtA) && view === :transpose
+    wrong && throw(ArgumentError(
+        "libSparse factors the $view of this complex matrix without its conjugation, and " *
+        "would solve with the conjugate matrix; factor SparseMatrixCSC($view(A)) instead"))
+    return
+end
+
+# SparseOrderCOLAMD orders the columns of AᵀA: libSparse crashes with it for every kind
+# but QR and CholeskyAtA
+function _check_order(kind::SparseFactorization_t, order::SparseOrder_t)
+    order == SparseOrderCOLAMD &&
+        !(kind in (SparseFactorizationQR, SparseFactorizationCholeskyAtA)) &&
+        throw(ArgumentError("SparseOrderCOLAMD applies to QR and CholeskyAtA only, not $kind"))
+    return
 end
 
 # Hungarian scalings that libSparse mishandles, checked before it allocates anything:
@@ -1401,7 +1433,8 @@ const _OPTIONS_DOC = """
 # Options
 
   - `order::SparseOrder_t`: fill-reducing ordering (`SparseOrderDefault`,
-    `SparseOrderAMD`, `SparseOrderMetis`, `SparseOrderCOLAMD`).
+    `SparseOrderAMD`, `SparseOrderMetis`, and for QR and CholeskyAtA only,
+    `SparseOrderCOLAMD`).
   - `scaling::SparseScaling_t`: matrix scaling (`SparseScalingDefault`,
     `SparseScalingUser` without a scaling vector, i.e. no scaling,
     `SparseScalingEquilibriationInf`, and on macOS 26+
@@ -1500,6 +1533,8 @@ function factor!(aa_fact::AAFactorization{T},
         # LinearAlgebra's cholesky and ldlt throw (libSparse reports a parameter error)
         kind in _SYMMETRIC_KINDS && LinearAlgebra.checksquare(aa_fact.matrixObj)
         _check_scaling(kind, aa_fact.matrixObj, nfopts.scalingMethod)
+        _check_view(kind, aa_fact.matrixObj)
+        _check_order(kind, sfopts.orderMethod)
         # matrixObj.matrix holds raw pointers into the CSC buffers; keep the
         # owning wrapper alive across the factorization call.
         fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact.matrixObj.matrix, sfopts, nfopts)
@@ -1578,42 +1613,107 @@ _throw_failure(f::SparseOpaqueFactorization, op::AbstractString,
                message::Union{String,Nothing} = nothing) =
     _libsparse_throw(f.status, op, f.symbolicFactorization.type, message)
 
+# the kind of the computed factorization of `f`
+_kind(f::AAFactorization) = f._factorization.symbolicFactorization.type
+
+# The rows of the right-hand side and of the solution: CholeskyAtA solves AᵀA x = b.
+function _solve_dims(f::AAFactorization)::Tuple{Int,Int}
+    m, n = size(f.matrixObj)::Tuple{Int,Int}
+    f._factorization.status != SparseYetToBeFactored &&
+        _kind(f) == SparseFactorizationCholeskyAtA && return (n, n)
+    return (m, n)
+end
+
+function _check_solve_dims(f::AAFactorization, b, x = nothing)
+    rows, cols = _solve_dims(f)
+    size(b, 1) == rows || throw(DimensionMismatch(
+        "the right-hand side has $(size(b, 1)) rows; the factorization needs $rows"))
+    x === nothing || size(x, 1) == cols || throw(DimensionMismatch(
+        "the solution has $(size(x, 1)) rows; the factorization gives $cols"))
+    return rows, cols
+end
+
+# Call `solve(factorization, args...)`, a libSparse solve with the factorization of `f`,
+# with `f` kept alive: the factorization is passed by value, and the finalizer of `f`
+# releases it. For QR, hold the lock of `f`: concurrent solves with one QR factorization
+# give wrong results.
+function _solving(solve::F, f::AAFactorization, args::Vararg{Any,N}) where {F,N}
+    GC.@preserve f begin
+        if _kind(f) == SparseFactorizationQR
+            lock(f._solve_lock) do
+                solve(f._factorization, args...)
+            end
+        else
+            solve(f._factorization, args...)
+        end
+    end
+    return nothing
+end
+
+# libSparse's LU factorizations of a transpose or an adjoint give wrong solutions for
+# several right-hand sides at once, and right ones for one at a time
+_by_column(f::AAFactorization, B::AbstractVecOrMat) =
+    size(B, 2) > 1 && _refactor_family(_kind(f)) == :LU && _view(f.matrixObj) !== :none
+
+# x = A \ b, and in place, with the computed factorization `f` of A
+function _solve!(f::AAFactorization{T}, b::StridedVecOrMat{T}, x::StridedVecOrMat{T}) where T
+    if _by_column(f, b)
+        for j in axes(b, 2)
+            _solve!(f, view(b, :, j), view(x, :, j))
+        end
+    else
+        _solving(SparseSolve, f, b, x)
+    end
+    return x
+end
+function _solve!(f::AAFactorization{T}, xb::StridedVecOrMat{T}) where T
+    if _by_column(f, xb)
+        for j in axes(xb, 2)
+            _solve!(f, view(xb, :, j))
+        end
+    else
+        _solving(SparseSolve, f, xb)
+    end
+    return xb
+end
+
 """
     solve(f::AAFactorization, b::StridedVecOrMat)
 
 Solve the linear system `Ax = b` using Apple's Sparse Solvers, returning the solution `x`.
 The factorization is computed lazily on the first call if not already factored.
 Equivalent to `f \\ b`.
+
+For a rectangular `A`, `x` is the least-squares solution (QR, for a tall `A`) or the
+minimum-norm solution (QR, for a wide `A`). A CholeskyAtA factorization solves
+`AᵀA x = b` (`AᴴA x = b` for complex `A`), so `b` has as many rows as `A` has columns.
 """
 function solve(aa_fact::AAFactorization{T}, b::StridedVecOrMat{T}) where T<:vTypes
-    size(aa_fact.matrixObj)[1] != size(b, 1) && throw(DimensionMismatch(
-        "Matrix and right-hand side size mismatch: got "
-        * "$(size(aa_fact.matrixObj)[1]) and $(size(b, 1))"))
+    _check_solve_dims(aa_fact, b)
     factor!(aa_fact)
-    x = Array{T}(undef, size(aa_fact.matrixObj)[2], size(b)[2:end]...)
-    SparseSolve(aa_fact._factorization, b, x)
-    _libsparse_throw(aa_fact._factorization.status, "solve")
-    return x
+    _, cols = _check_solve_dims(aa_fact, b)   # the kind is known now
+    return _solve!(aa_fact, b, Array{T}(undef, cols, size(b)[2:end]...))
 end
+
+Base.:(\)(aa_fact::AAFactorization{T}, b::StridedVecOrMat{T}) where T<:vTypes = solve(aa_fact, b)
 
 """
     solve!(f::AAFactorization, xb::StridedVecOrMat)
 
 Solve the linear system `Ax = b` in-place, overwriting `xb` with the solution.
 On input `xb` contains the right-hand side `b`; on output it contains the solution `x`.
-Equivalent to `ldiv!(f, xb)`.
+Equivalent to `ldiv!(f, xb)`. For a rectangular `A`, `xb` is a vector of
+`max(size(A)...)` elements (a matrix cannot hold both `b` and `x`).
 """
 function solve!(aa_fact::AAFactorization{T}, xb::StridedVecOrMat{T}) where T<:vTypes
-    ((xb isa StridedMatrix) &&
-        (size(aa_fact.matrixObj)[1] != size(aa_fact.matrixObj)[2])) &&
-        throw(ArgumentError("Can't in-place " *
-                "solve: x and b are different sizes and Julia cannot resize a matrix."
-            )
-        )
     factor!(aa_fact)
-    SparseSolve(aa_fact._factorization, xb)
-    _libsparse_throw(aa_fact._factorization.status, "solve")
-    return xb # written in imitation of KLU.jl, which also returns
+    m, n = size(aa_fact.matrixObj)
+    # (libSparse treats a CholeskyAtA of a rectangular matrix as the other rectangular
+    # factorizations here)
+    xb isa StridedMatrix && m != n && throw(ArgumentError(
+        "an in-place solve with a rectangular factorization needs a vector: a matrix " *
+        "cannot hold both the right-hand side and the solution"))
+    return _solve!(aa_fact, xb) # written in imitation of KLU.jl, which also returns
 end
 
 LinearAlgebra.ldiv!(aa_fact::AAFactorization{T}, xb::StridedVecOrMat{T}) where T<:vTypes =
@@ -1622,16 +1722,10 @@ LinearAlgebra.ldiv!(aa_fact::AAFactorization{T}, xb::StridedVecOrMat{T}) where T
 function LinearAlgebra.ldiv!(x::StridedVecOrMat{T},
                             aa_fact::AAFactorization{T},
                             b::StridedVecOrMat{T}) where T<:vTypes
-    size(aa_fact.matrixObj)[1] != size(b, 1) && throw(DimensionMismatch(
-        "Matrix and right-hand side size mismatch: got "
-        * "$(size(aa_fact.matrixObj)[1]) and $(size(b, 1))"))
-    size(aa_fact.matrixObj)[2] != size(x, 1) && throw(DimensionMismatch(
-        "Matrix and output size mismatch: got "
-        * "$(size(aa_fact.matrixObj)[2]) and $(size(x, 1))"))
+    _check_solve_dims(aa_fact, b, x)
     factor!(aa_fact)
-    SparseSolve(aa_fact._factorization, b, x)
-    _libsparse_throw(aa_fact._factorization.status, "solve")
-    return x
+    _check_solve_dims(aa_fact, b, x)
+    return _solve!(aa_fact, b, x)
 end
 
 # ============================================================
@@ -2232,8 +2326,12 @@ end
 Solve `A x = b` writing the result into `x`, using the caller-supplied
 `workspace` scratch buffer instead of allocating internally — for repeated or
 concurrent solves that reuse a factorization without per-call allocation. Size
-`workspace` with [`solve_workspace_size`](@ref)`(f, size(b, 2))`. Each
-concurrent thread must use its **own** workspace and its own `x`. Returns `x`.
+`workspace` with [`solve_workspace_size`](@ref)`(f, size(b, 2))`. The factorization
+must be computed already (with [`factor!`](@ref) or [`factor`](@ref)): unlike the other
+solves, this one does not compute it, so concurrent solves only read `f`. Each
+concurrent thread must use its **own** workspace and its own `x`; the solves of a QR
+factorization are serialized, since libSparse gives wrong results for concurrent ones.
+Returns `x`.
 
     solve!(f::AAFactorization, xb, workspace::Vector{UInt8})
 
@@ -2242,35 +2340,57 @@ output (square systems only).
 """
 function solve!(aa_fact::AAFactorization{T}, b::StridedVecOrMat{T},
                 x::StridedVecOrMat{T}, workspace::Vector{UInt8}) where {T<:vTypes}
-    m, n = size(aa_fact.matrixObj)
-    size(b, 1) == m || throw(DimensionMismatch("RHS has $(size(b,1)) rows; A has $m rows"))
-    size(x, 1) == n || throw(DimensionMismatch("solution has $(size(x,1)) rows; A has $n cols"))
+    _check_factored(aa_fact)
+    rows, cols = _check_solve_dims(aa_fact, b, x)
     nrhs = b isa AbstractVector ? 1 : size(b, 2)
-    factor!(aa_fact)
-    need = solve_workspace_size(aa_fact, nrhs)
-    length(workspace) >= need || throw(ArgumentError(
-        "workspace too small: need $need bytes, got $(length(workspace)); " *
-        "size it with solve_workspace_size(f, nrhs)"))
-    B = reshape(b, m, nrhs); X = reshape(x, n, nrhs)
-    _solve_ws!(aa_fact._factorization, B, X, workspace)
-    _libsparse_throw(aa_fact._factorization.status, "solve")
+    _check_workspace(aa_fact, workspace, nrhs)
+    # (a reshaped strided array that is not a StridedMatrix has no libSparse method either)
+    B = reshape(b, rows, nrhs)::StridedMatrix{T}
+    X = reshape(x, cols, nrhs)::StridedMatrix{T}
+    if _by_column(aa_fact, B)
+        for j in 1:nrhs
+            Bj, Xj = view(B, :, j:j), view(X, :, j:j)
+            _solving(_solve_ws!, aa_fact, Bj, Xj, workspace)
+        end
+    else
+        _solving(_solve_ws!, aa_fact, B, X, workspace)
+    end
     return x
 end
 
 function solve!(aa_fact::AAFactorization{T}, xb::StridedVecOrMat{T},
                 workspace::Vector{UInt8}) where {T<:vTypes}
+    _check_factored(aa_fact)
     m, n = size(aa_fact.matrixObj)
-    m == n || throw(ArgumentError("in-place workspace solve requires a square system"))
-    size(xb, 1) == n || throw(DimensionMismatch("RHS has $(size(xb,1)) rows; A is $m×$n"))
+    m == n || throw(ArgumentError("an in-place workspace solve requires a square system"))
+    _, cols = _check_solve_dims(aa_fact, xb)
     nrhs = xb isa AbstractVector ? 1 : size(xb, 2)
-    factor!(aa_fact)
-    need = solve_workspace_size(aa_fact, nrhs)
-    length(workspace) >= need || throw(ArgumentError(
-        "workspace too small: need $need bytes, got $(length(workspace))"))
-    XB = reshape(xb, n, nrhs)
-    _solve_ws!(aa_fact._factorization, XB, workspace)
-    _libsparse_throw(aa_fact._factorization.status, "solve")
+    _check_workspace(aa_fact, workspace, nrhs)
+    XB = reshape(xb, cols, nrhs)::StridedMatrix{T}
+    if _by_column(aa_fact, XB)
+        for j in 1:nrhs
+            XBj = view(XB, :, j:j)
+            _solving(_solve_ws!, aa_fact, XBj, workspace)
+        end
+    else
+        _solving(_solve_ws!, aa_fact, XB, workspace)
+    end
     return xb
+end
+
+# A workspace solve does not compute the factorization, so that concurrent solves only
+# read `f`: it must be computed already.
+function _check_factored(f::AAFactorization)
+    f._factorization.status == SparseYetToBeFactored && throw(ArgumentError(
+        "a workspace solve requires a computed factorization; call factor! first"))
+    _throw_failure(f._factorization, "solve")
+end
+
+function _check_workspace(f::AAFactorization, workspace::Vector{UInt8}, nrhs::Integer)
+    need = solve_workspace_size(f, nrhs)
+    length(workspace) >= need || throw(ArgumentError(
+        "workspace too small: need $need bytes, got $(length(workspace)); " *
+        "size it with solve_workspace_size(f, nrhs)"))
 end
 
 # ============================================================
@@ -2304,8 +2424,7 @@ end
 reference to the numeric factors it was created from, released by a finalizer, so it
 stays valid after its parent is refactorized. Apply it with `*` (multiply) or `\\`
 (solve)."""
-# mutable for the finalizer that releases its reference to the numeric factors
-mutable struct AASubfactor{T<:vTypes}
+mutable struct AASubfactor{T<:vTypes}   # mutable for the finalizer that releases its reference
     const _sub::SparseOpaqueSubfactor{T}
     const _parent::AAFactorization{T}
 end
@@ -2410,7 +2529,7 @@ function Base.:(*)(sub::AASubfactor{T}, x::StridedVecOrMat{T}) where {T<:vTypes}
     nrhs = x isa AbstractVector ? 1 : size(x, 2)
     X = reshape(x, n, nrhs)
     Y = zeros(T, m, nrhs)
-    GC.@preserve sub _subfactor_mul!(sub._sub, X, Y)
+    _applying(_subfactor_mul!, sub, X, Y)
     return x isa AbstractVector ? vec(Y) : Y
 end
 
@@ -2428,8 +2547,24 @@ function Base.:(\)(sub::AASubfactor{T}, b::StridedVecOrMat{T}) where {T<:vTypes}
     nrhs = b isa AbstractVector ? 1 : size(b, 2)
     B = reshape(b, m, nrhs)
     X = zeros(T, n, nrhs)
-    GC.@preserve sub _subfactor_solve!(sub._sub, B, X)
+    _applying(_subfactor_solve!, sub, B, X)
     return b isa AbstractVector ? vec(X) : X
+end
+
+# As `_solving`, for a subfactor: those of a QR factorization share its numeric factors,
+# and give wrong results when they are applied concurrently, so they take the lock of the
+# factorization they were created from.
+function _applying(apply::F, sub::AASubfactor, args::Vararg{Any,N}) where {F,N}
+    GC.@preserve sub begin
+        if sub._sub.factor.symbolicFactorization.type == SparseFactorizationQR
+            lock(sub._parent._solve_lock) do
+                apply(sub._sub, args...)
+            end
+        else
+            apply(sub._sub, args...)
+        end
+    end
+    return nothing
 end
 
 # ============================================================
@@ -2471,9 +2606,12 @@ is a vector of 1-based `(row, col)` tuples of the modified positions; `A_new` is
 a full copy of the matrix with those entries at their new values and the **same
 sparsity pattern** as the original.
 
-`f` must hold a **pivotless** LU factorization (`SparseFactorizationLUUnpivoted`,
-`SparseFactorizationLUSPP`, or `SparseFactorizationLUTPP`) — build it with
-`factor!(f, SparseFactorizationLUUnpivoted)`. Requires macOS 15.5+.
+`f` must hold an unpivoted LU factorization, or one with static or threshold partial
+pivoting (`SparseFactorizationLUUnpivoted`, `SparseFactorizationLUSPP`, or
+`SparseFactorizationLUTPP`), not the default `SparseFactorizationLU` — build it with
+`factor!(f, SparseFactorizationLUUnpivoted)`. `A_new` must be stored as the factored
+matrix, with the same sparsity pattern, and every position in `updated` must be a
+stored entry; otherwise an `ArgumentError` is thrown. Requires macOS 15.5+.
 `Float32`/`Float64`/`ComplexF32`/`ComplexF64`. Returns `f`.
 
 The update overwrites the numeric factors in place, so `f` holds its result even if
@@ -2492,10 +2630,21 @@ function update_partial_lu!(f::AAFactorization{T},
         "refactor! after a failed one"))
     t = fac.symbolicFactorization.type
     t in (SparseFactorizationLUUnpivoted, SparseFactorizationLUSPP, SparseFactorizationLUTPP) ||
-        throw(ArgumentError("update_partial_lu! requires a pivotless LU factorization " *
-            "(LUUnpivoted/LUSPP/LUTPP); f holds $t"))
-    size(f.matrixObj) == size(A_new) || throw(DimensionMismatch(
-        "update matrix size $(size(A_new)) ≠ factored size $(size(f.matrixObj))"))
+        throw(ArgumentError("update_partial_lu! requires an LUUnpivoted, LUSPP or " *
+            "LUTPP factorization; f holds $t"))
+    old = f.matrixObj
+    size(old) == size(A_new) || throw(DimensionMismatch(
+        "update matrix size $(size(A_new)) ≠ factored size $(size(old))"))
+    # libSparse checks neither: a different pattern gives wrong solutions, and a position
+    # out of range reads out of bounds
+    (_storage(A_new) == _storage(old) && A_new._colptr == old._colptr &&
+     A_new._rowval == old._rowval) || throw(ArgumentError(
+        "update_partial_lu! requires A_new to have the sparsity pattern and the storage " *
+        "of the factored matrix"))
+    for (i, j) in updated
+        checkbounds(Bool, A_new, i, j) && _is_stored(A_new, i, j) || throw(ArgumentError(
+            "updated position ($i, $j) is not a stored entry of the matrix"))
+    end
     # Flatten to the 0-based (row, col) pair list libSparse expects.
     idx = Vector{Cint}(undef, 2 * length(updated))
     @inbounds for (k, (i, j)) in enumerate(updated)
@@ -2514,6 +2663,12 @@ function update_partial_lu!(f::AAFactorization{T},
     # an argument error throws even with check = false
     (check || !_numerical_failure(newfac)) && _throw_failure(newfac, "update_partial_lu", message)
     return f
+end
+
+# whether (i, j) of `M` is a stored entry (`M` is not stored as one triangle)
+function _is_stored(M::AASparseMatrix, i::Integer, j::Integer)
+    row, col = _view(M) === :none ? (i, j) : (j, i)
+    return any(k -> M._rowval[k + 1] == row - 1, M._colptr[col]:(M._colptr[col + 1] - 1))
 end
 
 # ============================================================
@@ -2712,6 +2867,9 @@ function inertia(f::AAFactorization{T}) where {T<:vTypes}
     t == SparseFactorizationLDLTTPP || throw(ArgumentError(
         "inertia requires a SparseFactorizationLDLTTPP factorization (the default " *
         "`:ldlt`); f holds $t"))
+    # libSparse returns (0, 0, 0) for a complex symmetric matrix, which has no inertia
+    T <: Complex && !ishermitian(f.matrixObj) && throw(ArgumentError(
+        "inertia requires a Hermitian matrix; f holds a complex symmetric one"))
     rc, result = GC.@preserve f _inertia(fac)
     rc == 0 || error("SparseGetInertia failed with status $rc")
     return result
