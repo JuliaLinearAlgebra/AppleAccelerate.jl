@@ -2167,12 +2167,14 @@ struct SparseOpaqueSubfactor{T<:vTypes}
 end
 
 """Handle to a sub-factor (`Q`, `R`, `L`, `D`, `P`, …) of an
-[`AAFactorization`](@ref), created with [`subfactor`](@ref). Holds a *borrowed*
-reference into its parent factorization (kept alive by this object), so it needs
-no separate release. Apply it with `*` (multiply) or `\\` (solve)."""
-struct AASubfactor{T<:vTypes}
-    _sub::SparseOpaqueSubfactor{T}
-    _parent::AAFactorization{T}
+[`AAFactorization`](@ref), created with [`subfactor`](@ref). Holds its own
+reference to the numeric factors it was created from, released by a finalizer, so it
+stays valid after its parent is refactorized. Apply it with `*` (multiply) or `\\`
+(solve)."""
+# mutable for the finalizer that releases its reference to the numeric factors
+mutable struct AASubfactor{T<:vTypes}
+    const _sub::SparseOpaqueSubfactor{T}
+    const _parent::AAFactorization{T}
 end
 
 # Hand-bound rather than via `LibAccelerate`: the factorization is passed BY VALUE,
