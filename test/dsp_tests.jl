@@ -930,6 +930,65 @@ end
     end
 end
 
+# vDSP takes the transform length from its setup and does not check it against the data:
+# a too-small FFT setup silently gives wrong results, and a DFT setup longer than its input
+# reads past the input's end.
+@testset "Setups must fit the transform" begin
+    @testset "$T" for T in (Float32, Float64)
+        CT = Complex{T}
+        AA = AppleAccelerate
+        small = AA.plan_fft(8, T)
+        @test small.log2n == 3
+        # vDSP_create_fftsetup supports only radix 2.
+        @test_throws ArgumentError AA.plan_fft(16, T, 3)
+        @test_throws ArgumentError AA.plan_fft(16, T, 5)
+
+        x, X, A, R = randn(CT, 16), randn(CT, 9), randn(CT, 8, 16), randn(T, 16, 8)
+        ws = AA.FFTWorkspace{T}(256)
+        for f in (() -> AA.fft(x, small), () -> AA.fft!(copy(x), small),
+                  () -> AA.fft(A, small), () -> AA.fft!(copy(A), small),
+                  () -> AA.fft(x, small, ws), () -> AA.fft!(copy(x), small, ws),
+                  () -> AA.fft(A, small, ws), () -> AA.fft!(copy(A), small, ws),
+                  () -> AA.rfft(real(x), small), () -> AA.rfft(real(x), small, ws),
+                  () -> AA.rfft!(real(x), small),
+                  () -> AA.brfft(X, 16, small), () -> AA.brfft(X, 16, small, ws),
+                  () -> AA.rfft(R, small), () -> AA.rfft(R, small, ws),
+                  () -> AA.rfft!(copy(R), small, ws),
+                  () -> AA.brfft(randn(CT, 9, 8), 16, small),
+                  () -> AA.brfft(randn(CT, 9, 8), 16, small, ws),
+                  () -> AA.fft(A, 2, small), () -> AA.fft!(copy(A), 2, small),
+                  () -> AA.fft(A, 2, small, ws), () -> AA.fft!(copy(A), 2, small, ws),
+                  () -> AA.rfft(R, 1, small), () -> AA.rfft(R, 1, small, ws),
+                  () -> AA.rfft!(copy(R), 1, small),
+                  () -> AA.brfft(randn(CT, 9, 4), 16, 1, small))
+            @test_throws ArgumentError f()
+        end
+        err = try AA.fft(x, small) catch e; e end
+        @test occursin("16", err.msg) && occursin("8", err.msg)
+
+        # A larger setup is allowed.
+        big = AA.plan_fft(32, T)
+        @test AA.fft(x, big) ≈ AA.fft(x)
+        @test AA.fft(A, big) ≈ AA.fft(A)
+        @test AA.rfft(R, big) ≈ AA.rfft(R)
+    end
+
+    @testset "DFT and DCT setups have a fixed length" begin
+        AA = AppleAccelerate
+        for T in (Float32, Float64)
+            s = AA.plan_dft(32, AA.DFT_FORWARD, T)
+            @test s.length == 32
+            @test_throws DimensionMismatch AA.dft(randn(Complex{T}, 16), s)
+            @test_throws DimensionMismatch AA.dft(randn(Complex{T}, 64), s)
+            @test_throws DimensionMismatch AA.dft(randn(T, 32), randn(T, 16), s)
+            @test AA.dft(randn(Complex{T}, 32), s) isa Vector{Complex{T}}
+        end
+        d = AA.plan_dct(32, 2)
+        @test_throws DimensionMismatch AA.dct(randn(Float32, 16), d)
+        @test_throws DimensionMismatch AA.dct(randn(Float32, 64), d)
+    end
+end
+
 @testset "DCT types 2/3/4 vs DSP.dct/idct" begin
     # vDSP DCT-II is unnormalized vs DSP's orthonormal DCT. Cross-validate the
     # supported types (2, 3, 4) against the orthonormal reference with the fixed

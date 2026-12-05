@@ -20,13 +20,17 @@
 mutable struct DFTSetup{T}
     setup::Ptr{Cvoid}
     direction::Int
+    length::Int   # vDSP_DFT_Execute and vDSP_DCT_Execute transform exactly this many points
 
-    function DFTSetup(T::DataType, setup::Ptr{Cvoid}, direction::Int)
-        dftsetup = new{T}(setup, direction)
+    function DFTSetup(T::DataType, setup::Ptr{Cvoid}, direction::Int, length::Int)
+        dftsetup = new{T}(setup, direction, length)
         finalizer(plan_destroy, dftsetup)
         dftsetup
     end
 end
+
+@noinline _setup_length_mismatch(n, setup::DFTSetup) = throw(DimensionMismatch(
+    "input length $n does not match setup length $(setup.length)"))
 
 mutable struct Biquad{T}
     setup::Ptr{Cvoid}
@@ -729,7 +733,7 @@ function plan_dct(length::Int,  dct_type::Int, previous=C_NULL)
                              (Ptr{Cvoid}, UInt64, UInt64),
                              previous, length, dct_type)
     setup == C_NULL && error("vDSP_DCT_CreateSetup failed to create a setup for length $length and DCT type $dct_type")
-    return DFTSetup(Float32, setup, 0)
+    return DFTSetup(Float32, setup, 0, length)
 end
 
 """
@@ -748,6 +752,7 @@ Wraps [`vDSP_DCT_Execute`](https://developer.apple.com/documentation/accelerate/
 """
 function dct(X::StridedVector{Float32}, setup::DFTSetup)
     _check_contiguous(X)
+    length(X) == setup.length || _setup_length_mismatch(length(X), setup)
     result = similar(X)
     LibAccelerate.vDSP_DCT_Execute(setup.setup,X,result)
     return result
@@ -812,7 +817,7 @@ function plan_dft(length::Int, direction::Int, ::Type{Float32}=Float32; previous
                   (Ptr{Cvoid}, UInt64, Cint),
                   previous isa DFTSetup ? previous.setup : previous, length, Cint(direction))
     setup == C_NULL && error("Invalid DFT length $length. Length must be a power of two, or f*(2^k) where f ∈ {3,5,15} and k ≥ 3")
-    return DFTSetup(Float32, setup, direction)
+    return DFTSetup(Float32, setup, direction, length)
 end
 
 function plan_dft(length::Int, direction::Int, ::Type{Float64}; previous=C_NULL)
@@ -820,7 +825,7 @@ function plan_dft(length::Int, direction::Int, ::Type{Float64}; previous=C_NULL)
                   (Ptr{Cvoid}, UInt64, Cint),
                   previous isa DFTSetup ? previous.setup : previous, length, Cint(direction))
     setup == C_NULL && error("Invalid DFT length $length. Length must be a power of two, or f*(2^k) where f ∈ {3,5,15} and k ≥ 3")
-    return DFTSetup(Float64, setup, direction)
+    return DFTSetup(Float64, setup, direction, length)
 end
 
 """
@@ -834,6 +839,8 @@ Returns: `(Or, Oi)` — real and imaginary parts of the output.
 function dft(Ir::StridedVector{Float32}, Ii::StridedVector{Float32}, setup::DFTSetup{Float32})
     _check_contiguous(Ir, Ii)
     n = length(Ir)
+    length(Ii) == n || throw(DimensionMismatch("Ir and Ii must have equal lengths (got $(n) and $(length(Ii)))"))
+    n == setup.length || _setup_length_mismatch(n, setup)
     Or = Vector{Float32}(undef, n)
     Oi = Vector{Float32}(undef, n)
     LibAccelerate.vDSP_DFT_Execute(setup.setup,Ir,Ii,Or,Oi)
@@ -843,6 +850,8 @@ end
 function dft(Ir::StridedVector{Float64}, Ii::StridedVector{Float64}, setup::DFTSetup{Float64})
     _check_contiguous(Ir, Ii)
     n = length(Ir)
+    length(Ii) == n || throw(DimensionMismatch("Ir and Ii must have equal lengths (got $(n) and $(length(Ii)))"))
+    n == setup.length || _setup_length_mismatch(n, setup)
     Or = Vector{Float64}(undef, n)
     Oi = Vector{Float64}(undef, n)
     LibAccelerate.vDSP_DFT_ExecuteD(setup.setup,Ir,Ii,Or,Oi)
@@ -903,24 +912,7 @@ end
 
 mutable struct FFTSetup{T}
     plan::Ptr{Cvoid}
-
-    function FFTSetup{Float64}(n::Integer, radix::Integer = 2)
-        ispow2(n) || throw(ArgumentError("n must be a power of 2 (got n = $(n))"))
-        logn = trailing_zeros(n)
-        plan = Ptr{Cvoid}(LibAccelerate.vDSP_create_fftsetupD(logn, radix))
-        setup = new{Float64}(plan)
-        finalizer(destroy_fftsetup, setup)
-        setup
-    end
-
-    function FFTSetup{Float32}(n::Integer, radix::Integer = 2)
-        ispow2(n) || throw(ArgumentError("n must be a power of 2 (got n = $(n))"))
-        logn = trailing_zeros(n)
-        plan = Ptr{Cvoid}(LibAccelerate.vDSP_create_fftsetup(logn, radix))
-        setup = new{Float32}(plan)
-        finalizer(destroy_fftsetup, setup)
-        setup
-    end
+    log2n::Int   # the setup serves radix-2 transforms of up to 2^log2n points
 
     # Raw constructor: create a setup directly from a base-2 exponent and radix
     # code (kFFTRadix2/3/5). Used by the radix-3 / radix-5 FFT wrappers, whose
@@ -928,24 +920,42 @@ mutable struct FFTSetup{T}
     function FFTSetup{Float64}(::Val{:raw}, log2n::Integer, radix::Integer)
         plan = Ptr{Cvoid}(LibAccelerate.vDSP_create_fftsetupD(log2n, radix))
         plan == C_NULL && error("vDSP_create_fftsetupD failed (log2n=$log2n, radix=$radix)")
-        setup = new{Float64}(plan)
+        setup = new{Float64}(plan, log2n)
         finalizer(destroy_fftsetup, setup)
         setup
     end
     function FFTSetup{Float32}(::Val{:raw}, log2n::Integer, radix::Integer)
         plan = Ptr{Cvoid}(LibAccelerate.vDSP_create_fftsetup(log2n, radix))
         plan == C_NULL && error("vDSP_create_fftsetup failed (log2n=$log2n, radix=$radix)")
-        setup = new{Float32}(plan)
+        setup = new{Float32}(plan, log2n)
         finalizer(destroy_fftsetup, setup)
         setup
     end
 end
+
+# `radix` is the transform's radix, not vDSP's radix code: kFFTRadix2 is 0, and
+# vDSP_create_fftsetup supports only radix 2.
+function FFTSetup{T}(n::Integer, radix::Integer = 2) where {T<:Union{Float32,Float64}}
+    ispow2(n) || throw(ArgumentError("n must be a power of 2 (got n = $(n))"))
+    radix == 2 || throw(ArgumentError("power-of-2 FFT setups use radix 2 (got radix = $(radix))"))
+    return FFTSetup{T}(Val(:raw), trailing_zeros(n), Int(LibAccelerate.kFFTRadix2))
+end
+
+# vDSP's FFTs require a setup created for at least the transform length (for a 2D
+# transform, its larger dimension).
+@noinline _setup_too_small(setup::FFTSetup{T}, n) where {T} = throw(ArgumentError(string(
+    "FFT setup handles transforms of up to ", 1 << setup.log2n, " points; this one needs ",
+    n, ". Create a large enough setup, e.g. with plan_fft(", n, ", ", T, ").")))
+@inline _check_setup(setup::FFTSetup, n::Integer) =
+    n <= 1 << setup.log2n || _setup_too_small(setup, n)
 
 """
     plan_fft(x::VecOrMat{Complex{T}}) where T <: Union{Float32, Float64}
     plan_fft(n::Integer, [T=Float64], [radix=2])
 
 Create a reusable FFT setup object for repeated transforms of the same size.
+The setup serves transforms of up to `n` points (for a matrix, up to its larger
+dimension); a larger transform throws an `ArgumentError`. `radix` must be 2.
 Wraps [`vDSP_create_fftsetup`](https://developer.apple.com/documentation/accelerate/vdsp_create_fftsetup) /
 [`vDSP_create_fftsetupD`](https://developer.apple.com/documentation/accelerate/vdsp_create_fftsetupd).
 The setup is automatically destroyed when garbage collected.
@@ -1049,6 +1059,7 @@ function _fft1d(r::StridedVector{ComplexF64}, setup::FFTSetup{Float64}, directio
     n = length(r)
     ispow2(n) || throw(ArgumentError("length of input must be a power of 2 (got n = $(n))"))
     logn = trailing_zeros(n)
+    _check_setup(setup, n)
 
     realp = real(r)
     imagp = imag(r)
@@ -1069,6 +1080,7 @@ function _fft1d(r::StridedVector{ComplexF32}, setup::FFTSetup{Float32}, directio
     n = length(r)
     ispow2(n) || throw(ArgumentError("length of input must be a power of 2 (got n = $(n))"))
     logn = trailing_zeros(n)
+    _check_setup(setup, n)
 
     realp = Float32.(real(r))
     imagp = Float32.(imag(r))
@@ -1092,6 +1104,7 @@ function _fft2d(r::StridedMatrix{ComplexF64}, setup::FFTSetup{Float64}, directio
     ispow2(nrows) && ispow2(ncols) || throw(ArgumentError("dimensions must be powers of 2 (got nrows = $(nrows), ncols = $(ncols))"))
     log2nr = trailing_zeros(nrows)
     log2nc = trailing_zeros(ncols)
+    _check_setup(setup, max(nrows, ncols))
 
     realp = real.(r)
     imagp = imag.(r)
@@ -1114,6 +1127,7 @@ function _fft2d(r::StridedMatrix{ComplexF32}, setup::FFTSetup{Float32}, directio
     ispow2(nrows) && ispow2(ncols) || throw(ArgumentError("dimensions must be powers of 2 (got nrows = $(nrows), ncols = $(ncols))"))
     log2nr = trailing_zeros(nrows)
     log2nc = trailing_zeros(ncols)
+    _check_setup(setup, max(nrows, ncols))
 
     realp = Float32.(real.(r))
     imagp = Float32.(imag.(r))
@@ -1226,6 +1240,7 @@ function _fft1d!(x::StridedVector{ComplexF64}, setup::FFTSetup{Float64}, directi
     n = length(x)
     ispow2(n) || throw(ArgumentError("length of input must be a power of 2 (got n = $(n))"))
     logn = trailing_zeros(n)
+    _check_setup(setup, n)
 
     realp = real.(x)
     imagp = imag.(x)
@@ -1245,6 +1260,7 @@ function _fft1d!(x::StridedVector{ComplexF32}, setup::FFTSetup{Float32}, directi
     n = length(x)
     ispow2(n) || throw(ArgumentError("length of input must be a power of 2 (got n = $(n))"))
     logn = trailing_zeros(n)
+    _check_setup(setup, n)
 
     realp = Float32.(real.(x))
     imagp = Float32.(imag.(x))
@@ -1267,6 +1283,7 @@ function _fft2d!(x::StridedMatrix{ComplexF64}, setup::FFTSetup{Float64}, directi
     ispow2(nrows) && ispow2(ncols) || throw(ArgumentError("dimensions must be powers of 2 (got nrows = $(nrows), ncols = $(ncols))"))
     log2nr = trailing_zeros(nrows)
     log2nc = trailing_zeros(ncols)
+    _check_setup(setup, max(nrows, ncols))
 
     realp = real.(x)
     imagp = imag.(x)
@@ -1288,6 +1305,7 @@ function _fft2d!(x::StridedMatrix{ComplexF32}, setup::FFTSetup{Float32}, directi
     ispow2(nrows) && ispow2(ncols) || throw(ArgumentError("dimensions must be powers of 2 (got nrows = $(nrows), ncols = $(ncols))"))
     log2nr = trailing_zeros(nrows)
     log2nc = trailing_zeros(ncols)
+    _check_setup(setup, max(nrows, ncols))
 
     realp = Float32.(real.(x))
     imagp = Float32.(imag.(x))
@@ -1363,6 +1381,7 @@ function _rfft1d(x::StridedVector{Float64}, setup::FFTSetup{Float64})
     n = length(x)
     ispow2(n) || throw(ArgumentError("length of input must be a power of 2 (got n = $(n))"))
     logn = trailing_zeros(n)
+    _check_setup(setup, n)
     half = n >> 1
 
     # Pack real input into split-complex: realp[k]=x[2k-1], imagp[k]=x[2k] (1-based)
@@ -1392,6 +1411,7 @@ function _rfft1d(x::StridedVector{Float32}, setup::FFTSetup{Float32})
     n = length(x)
     ispow2(n) || throw(ArgumentError("length of input must be a power of 2 (got n = $(n))"))
     logn = trailing_zeros(n)
+    _check_setup(setup, n)
     half = n >> 1
 
     inp_realp = Float32.(x[1:2:end])
@@ -1421,6 +1441,7 @@ end
 function _brfft1d(X::StridedVector{ComplexF64}, n::Int, setup::FFTSetup{Float64})
     ispow2(n) || throw(ArgumentError("output length must be a power of 2 (got n = $(n))"))
     logn = trailing_zeros(n)
+    _check_setup(setup, n)
     half = n >> 1
     length(X) == half + 1 || throw(DimensionMismatch("input must have length n÷2+1 (got length $(length(X)))"))
 
@@ -1456,6 +1477,7 @@ end
 function _brfft1d(X::StridedVector{ComplexF32}, n::Int, setup::FFTSetup{Float32})
     ispow2(n) || throw(ArgumentError("output length must be a power of 2 (got n = $(n))"))
     logn = trailing_zeros(n)
+    _check_setup(setup, n)
     half = n >> 1
     length(X) == half + 1 || throw(DimensionMismatch("input must have length n÷2+1 (got length $(length(X)))"))
 
@@ -1525,6 +1547,7 @@ for (T, SC, fft2d_zrop) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft2d_zropD)
             n1 >= 2 && n2 >= 2 || throw(ArgumentError("each dimension must be at least 2 (got n1 = $(n1), n2 = $(n2))"))
             log2n1 = trailing_zeros(n1)
             log2n2 = trailing_zeros(n2)
+            _check_setup(setup, max(n1, n2))
             h1 = n1 >> 1
             h2 = n2 >> 1
 
@@ -1568,6 +1591,7 @@ for (T, SC, fft2d_zrop) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft2d_zropD)
             n1 >= 2 && n2 >= 2 || throw(ArgumentError("each dimension must be at least 2 (got n1 = $(n1), n2 = $(n2))"))
             log2n1 = trailing_zeros(n1)
             log2n2 = trailing_zeros(n2)
+            _check_setup(setup, max(n1, n2))
             h1 = n1 >> 1
             h2 = n2 >> 1
             size(X, 1) == h1 + 1 || throw(DimensionMismatch("input must have size (n1÷2+1)×n2 (got size $(size(X)))"))
@@ -1651,7 +1675,7 @@ for (T, createfn, execfn) in ((Float64, :vDSP_DFT_zrop_CreateSetupD, :vDSP_DFT_E
         function _plan_rdft(n::Int, direction::Int, ::Type{$T})
             setup = LibAccelerate.$createfn(C_NULL, n, Cint(direction))
             setup == C_NULL && _unsupported_rfft_length(n)
-            return DFTSetup($T, Ptr{Cvoid}(setup), direction)
+            return DFTSetup($T, Ptr{Cvoid}(setup), direction, n)
         end
 
         function _rfft1d_dft(x::StridedVector{$T})
@@ -1803,6 +1827,7 @@ for (T, SC, fftm_zop) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fftm_zopD),
             m = dims == 1 ? ncols : nrows          # number of transforms
             ispow2(n) || throw(ArgumentError("transform length must be a power of 2 (got n = $(n))"))
             logn = trailing_zeros(n)
+            _check_setup(setup, n)
             # Julia is column-major: for column transforms (dims=1) the element
             # stride is 1 and consecutive transforms are nrows apart; for row
             # transforms (dims=2) it is the other way around.
@@ -1908,6 +1933,7 @@ for (T, SC, zopt, zipt) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft_zoptD, :
             ispow2(n) || throw(ArgumentError("length of input must be a power of 2 (got n = $(n))"))
             length(ws.realp) >= n || _ws_too_small(length(ws.realp), n)
             logn = trailing_zeros(n)
+            _check_setup(setup, n)
             realp = $T.(real.(r)); imagp = $T.(imag.(r))
             retr = Vector{$T}(undef, n); reti = Vector{$T}(undef, n)
             wr = ws.realp; wi = ws.imagp
@@ -1926,6 +1952,7 @@ for (T, SC, zopt, zipt) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft_zoptD, :
             ispow2(n) || throw(ArgumentError("length of input must be a power of 2 (got n = $(n))"))
             length(ws.realp) >= n || _ws_too_small(length(ws.realp), n)
             logn = trailing_zeros(n)
+            _check_setup(setup, n)
             realp = $T.(real.(x)); imagp = $T.(imag.(x))
             wr = ws.realp; wi = ws.imagp
             GC.@preserve realp imagp wr wi begin
@@ -1951,6 +1978,7 @@ for (T, SC, zopt, zipt) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft2d_zoptD,
             ispow2(nrows) && ispow2(ncols) || throw(ArgumentError("dimensions must be powers of 2 (got nrows = $(nrows), ncols = $(ncols))"))
             length(ws.realp) >= nrows*ncols || _ws_too_small(length(ws.realp), nrows*ncols)
             log2nr = trailing_zeros(nrows); log2nc = trailing_zeros(ncols)
+            _check_setup(setup, max(nrows, ncols))
             realp = $T.(real.(r)); imagp = $T.(imag.(r))
             retr = Matrix{$T}(undef, nrows, ncols); reti = Matrix{$T}(undef, nrows, ncols)
             wr = ws.realp; wi = ws.imagp
@@ -1970,6 +1998,7 @@ for (T, SC, zopt, zipt) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft2d_zoptD,
             ispow2(nrows) && ispow2(ncols) || throw(ArgumentError("dimensions must be powers of 2 (got nrows = $(nrows), ncols = $(ncols))"))
             length(ws.realp) >= nrows*ncols || _ws_too_small(length(ws.realp), nrows*ncols)
             log2nr = trailing_zeros(nrows); log2nc = trailing_zeros(ncols)
+            _check_setup(setup, max(nrows, ncols))
             realp = $T.(real.(x)); imagp = $T.(imag.(x))
             wr = ws.realp; wi = ws.imagp
             GC.@preserve realp imagp wr wi begin
@@ -2046,6 +2075,7 @@ for (T, SC, zropt) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft_zroptD),
             half = n >> 1
             length(ws.realp) >= half || _ws_too_small(length(ws.realp), half)
             logn = trailing_zeros(n)
+            _check_setup(setup, n)
             inp_realp = x[1:2:end]; inp_imagp = x[2:2:end]
             out_realp = Vector{$T}(undef, half); out_imagp = Vector{$T}(undef, half)
             wr = ws.realp; wi = ws.imagp
@@ -2071,6 +2101,7 @@ for (T, SC, zropt) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft_zroptD),
             length(X) == half + 1 || throw(DimensionMismatch("input must have length n÷2+1"))
             length(ws.realp) >= half || _ws_too_small(length(ws.realp), half)
             logn = trailing_zeros(n)
+            _check_setup(setup, n)
             inp_realp = Vector{$T}(undef, half); inp_imagp = Vector{$T}(undef, half)
             inp_realp[1] = real(X[1]); inp_imagp[1] = real(X[half + 1])
             @inbounds for k in 2:half
@@ -2110,6 +2141,7 @@ for (T, SC, zrip, zript) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft_zripD, 
             n >= 2 || throw(ArgumentError("length must be at least 2 (got n = $(n))"))
             half = n >> 1
             logn = trailing_zeros(n)
+            _check_setup(setup, n)
             if ws === nothing
                 GC.@preserve x begin
                     p = pointer(x)
@@ -2149,6 +2181,7 @@ for (T, SC, zropt, zript) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft2d_zrop
             n1 >= 2 && n2 >= 2 || throw(ArgumentError("each dimension must be at least 2 (got n1 = $(n1), n2 = $(n2))"))
             length(ws.realp) >= (n1 >> 1) * n2 || _ws_too_small(length(ws.realp), (n1 >> 1) * n2)
             log2n1 = trailing_zeros(n1); log2n2 = trailing_zeros(n2)
+            _check_setup(setup, max(n1, n2))
             h1 = n1 >> 1; h2 = n2 >> 1
             inp_realp = x[1:2:end, :]; inp_imagp = x[2:2:end, :]
             out_realp = Matrix{$T}(undef, h1, n2); out_imagp = Matrix{$T}(undef, h1, n2)
@@ -2171,6 +2204,7 @@ for (T, SC, zropt, zript) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft2d_zrop
             n1 >= 2 && n2 >= 2 || throw(ArgumentError("each dimension must be at least 2 (got n1 = $(n1), n2 = $(n2))"))
             length(ws.realp) >= (n1 >> 1) * n2 || _ws_too_small(length(ws.realp), (n1 >> 1) * n2)
             log2n1 = trailing_zeros(n1); log2n2 = trailing_zeros(n2)
+            _check_setup(setup, max(n1, n2))
             h1 = n1 >> 1
             realp = x[1:2:end, :]; imagp = x[2:2:end, :]   # packed in-place buffer
             wr = ws.realp; wi = ws.imagp
@@ -2189,6 +2223,7 @@ for (T, SC, zropt, zript) in ((Float64, :DSPDoubleSplitComplex, :vDSP_fft2d_zrop
             n1 >= 2 && n2 >= 2 || throw(ArgumentError("each dimension must be at least 2 (got n1 = $(n1), n2 = $(n2))"))
             length(ws.realp) >= (n1 >> 1) * n2 || _ws_too_small(length(ws.realp), (n1 >> 1) * n2)
             log2n1 = trailing_zeros(n1); log2n2 = trailing_zeros(n2)
+            _check_setup(setup, max(n1, n2))
             h1 = n1 >> 1
             size(X, 1) == h1 + 1 || throw(DimensionMismatch("input must have size (n1÷2+1)×n2 (got size $(size(X)))"))
             inp_realp, inp_imagp = _pack_rfft2d(X, n1, n2)
@@ -2303,6 +2338,7 @@ for (T, SC, zip, zipt, zopt) in
             n = size(x, dims); m = dims == 1 ? ncols : nrows
             ispow2(n) || throw(ArgumentError("transform length must be a power of 2 (got n = $(n))"))
             logn = trailing_zeros(n)
+            _check_setup(setup, n)
             elstride, batchstride = dims == 1 ? (1, nrows) : (nrows, 1)
             realp = $T.(real.(x)); imagp = $T.(imag.(x))
             if ws === nothing
@@ -2333,6 +2369,7 @@ for (T, SC, zip, zipt, zopt) in
             ispow2(n) || throw(ArgumentError("transform length must be a power of 2 (got n = $(n))"))
             length(ws.realp) >= nrows*ncols || _ws_too_small(length(ws.realp), nrows*ncols)
             logn = trailing_zeros(n)
+            _check_setup(setup, n)
             elstride, batchstride = dims == 1 ? (1, nrows) : (nrows, 1)
             realp = $T.(real.(x)); imagp = $T.(imag.(x))
             retr = Matrix{$T}(undef, nrows, ncols); reti = Matrix{$T}(undef, nrows, ncols)
@@ -2427,6 +2464,7 @@ for (T, SC, zrop, zropt, zrip, zript) in
             n1, n2 = size(x)
             ispow2(n1) && n1 >= 2 || throw(ArgumentError("column length must be a power of 2 ≥ 2 (got n1 = $(n1))"))
             half = n1 >> 1; logn = trailing_zeros(n1)
+            _check_setup(setup, n1)
             inr = x[1:2:end, :]; ini = x[2:2:end, :]
             outr = Matrix{$T}(undef, half, n2); outi = Matrix{$T}(undef, half, n2)
             if ws === nothing
@@ -2455,6 +2493,7 @@ for (T, SC, zrop, zropt, zrip, zript) in
             n1, n2 = size(x)
             ispow2(n1) && n1 >= 2 || throw(ArgumentError("column length must be a power of 2 ≥ 2 (got n1 = $(n1))"))
             half = n1 >> 1; logn = trailing_zeros(n1)
+            _check_setup(setup, n1)
             inr = x[1:2:end, :]; ini = x[2:2:end, :]
             if ws === nothing
                 GC.@preserve inr ini begin
@@ -2477,6 +2516,7 @@ for (T, SC, zrop, zropt, zrip, zript) in
         function _brfftm1(X::StridedMatrix{Complex{$T}}, n1::Int, setup::FFTSetup{$T}, ws::Union{Nothing,FFTWorkspace{$T}})
             ispow2(n1) && n1 >= 2 || throw(ArgumentError("output column length must be a power of 2 ≥ 2 (got n1 = $(n1))"))
             half = n1 >> 1; logn = trailing_zeros(n1)
+            _check_setup(setup, n1)
             size(X, 1) == half + 1 || throw(DimensionMismatch("input must have $(half+1) rows"))
             m = size(X, 2)
             inr, ini = _pack_rfftm(X, half, m)
