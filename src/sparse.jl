@@ -1294,7 +1294,9 @@ function _detect_structure(S::SparseMatrixCSC, kind::SparseFactorization_t)
     symmetric_kind = kind == SparseFactorizationTBD || _refactor_family(kind) == :Symmetric
     if symmetric_kind && ishermitian(S)
         return AASparseMatrix(eltype(S) <: Complex ? Hermitian(S, :L) : Symmetric(S, :L))
-    elseif symmetric_kind && kind != SparseFactorizationTBD && issymmetric(S)
+    elseif symmetric_kind && kind != SparseFactorizationTBD
+        issymmetric(S) || throw(ArgumentError(
+            "$kind needs a symmetric or Hermitian matrix, but the matrix is neither"))
         return AASparseMatrix(Symmetric(S, :L))
     end
     return AASparseMatrix(S)
@@ -1347,7 +1349,7 @@ function _check_storage(kind::SparseFactorization_t, A::AASparseMatrix)
         one_triangle || throw(ArgumentError(
             "$kind needs a symmetric or Hermitian matrix stored as one triangle: wrap it, " *
             "e.g. AASparseMatrix(Symmetric(S, :L)) or AASparseMatrix(Hermitian(S, :L)), " *
-            "or pass the SparseMatrixCSC to factor, which tests the values"))
+            "or pass a symmetric SparseMatrixCSC to factor, which tests the values"))
     end
     return
 end
