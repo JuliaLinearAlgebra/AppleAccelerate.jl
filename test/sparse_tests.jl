@@ -1838,7 +1838,12 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test cholesky!(c, P; check = false) === c
         @test issuccess(c)
         # argument errors throw even with check = false
-        @test_throws ArgumentError AA.factor(SparseMatrixCSC{T,Int64}(sprandn(6, 4, 0.5)), :cholesky; check = false)
+        @test_throws ArgumentError AA.factor(SparseMatrixCSC{T,Int64}(sparse(T[1 2; 3 4])), :cholesky; check = false)
+        # a rectangular matrix: DimensionMismatch, as LinearAlgebra's cholesky and ldlt throw
+        rect = SparseMatrixCSC{T,Int64}(sprandn(6, 4, 0.5))
+        @test_throws DimensionMismatch AA.factor(rect, :cholesky; check = false)
+        @test_throws DimensionMismatch AA.factor(rect, :ldlt)
+        @test_throws DimensionMismatch AA.factor(rect, AA.SparseFactorizationLDLTUnpivoted)
     end
 
     @testset "check = false: QR and unpivoted LDLᵀ $T" for T in (Float32, Float64)

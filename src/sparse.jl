@@ -1433,8 +1433,14 @@ reuse its symbolic part once the values change, except for a structurally singul
 matrix, which has none (build a new factorization with [`factor`](@ref)). Solving
 with a failed factorization throws the exception of its failure.
 
-Invalid arguments throw an `ArgumentError` (or a `DimensionMismatch`), even with
-`check = false`.
+These are the exceptions of SparseArrays' CHOLMOD and UMFPACK factorizations,
+which also report the index `0` and also throw when solving with a failed
+factorization.
+
+Invalid arguments throw an `ArgumentError`, even with `check = false`: for
+example, Cholesky or LDLᵀ of a matrix that is not symmetric or Hermitian, as with
+CHOLMOD. A rectangular matrix throws a `DimensionMismatch`, as with `cholesky` and
+`ldlt`.
 
 $(_OPTIONS_DOC)
 
@@ -1473,6 +1479,9 @@ function factor!(aa_fact::AAFactorization{T},
                    (nrow == ncol && lu_ok)        ? SparseFactorizationLU :
                                                     SparseFactorizationQR
         end
+        # a symmetric factorization of a rectangular matrix: DimensionMismatch, as
+        # LinearAlgebra's cholesky and ldlt throw (libSparse reports a parameter error)
+        kind in _SYMMETRIC_KINDS && LinearAlgebra.checksquare(aa_fact.matrixObj)
         _check_scaling(kind, aa_fact.matrixObj, nfopts.scalingMethod)
         # matrixObj.matrix holds raw pointers into the CSC buffers; keep the
         # owning wrapper alive across the factorization call.
@@ -1498,6 +1507,10 @@ end
 # from a failed numeric factorization (that refactor! can recompute)
 _has_numeric(f::SparseOpaqueFactorization) =
     f.symbolicFactorization.status == SparseStatusOk && f.numericFactorization != C_NULL
+
+# the factorizations of a symmetric or Hermitian matrix, which must be square
+const _SYMMETRIC_KINDS = (SparseFactorizationCholesky, SparseFactorizationLDLT,
+    SparseFactorizationLDLTUnpivoted, SparseFactorizationLDLTSBK, SparseFactorizationLDLTTPP)
 
 # a failure of the matrix's values or structure that `check = false` keeps, as opposed to
 # an argument error or an internal error
