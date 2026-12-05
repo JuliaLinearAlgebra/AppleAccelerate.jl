@@ -21,7 +21,7 @@ using .LibAccelerate:
 # back across the C QUADPACK frames and rethrown in `integrate` (throwing
 # directly through the C frames is undefined behavior).
 mutable struct _QuadratureBox
-    f::Any
+    const f::Any
     err::Any
 end
 

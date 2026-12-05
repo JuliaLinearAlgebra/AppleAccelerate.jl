@@ -419,6 +419,16 @@ if AA.get_macos_version() >= v"15"
         AA.bnns_graph_run(cc, "x" => permutedims(X))
     end
     GC.gc(); GC.gc()
+
+    # The compiled graph is freed once the graph and every context made from it are.
+    gg = AA.BNNSGraph(dense)
+    finalize(gg)
+    @test gg.graph.data == C_NULL
+    gg = AA.BNNSGraph(dense); cc = AA.BNNSGraphContext(gg)
+    finalize(gg)
+    @test gg.graph.data != C_NULL
+    finalize(cc)
+    @test gg.graph.data == C_NULL
     @test AA.bnns_graph_run(c, "x" => permutedims(X))["z"] == Z
 end
 end
