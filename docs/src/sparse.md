@@ -269,7 +269,8 @@ nothing # hide
 ```
 
 `F` must already hold a completed factorization (call `factor!`/`solve` once first),
-and `A` must have the same number of stored nonzeros as the original matrix.
+and `A` must have the same number of stored nonzeros as the original matrix, stored
+the same way (both triangles, or the same triangle).
 
 Pass numeric options to change them, e.g. `refactor!(F, P2; pivot_tolerance = 0.5)`
 to pivot more conservatively after an inaccurate solve. libSparse's in-place

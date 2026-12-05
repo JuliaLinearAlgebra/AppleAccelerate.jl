@@ -1281,6 +1281,22 @@ for (T, suff, kind) in _REFACTOR_KINDS
     end
 end
 
+# How a matrix is stored: its kind (ordinary, symmetric, Hermitian, ...), and for a
+# matrix stored as one triangle, which one. libSparse reads the same values through
+# a different layout as a different matrix, so refactor! requires the same storage.
+function _storage(A::AASparseMatrix{T}) where T
+    att = A.matrix.structure.attributes
+    kind = att & (T <: Complex ? ATT_KIND_MASK_COMPLEX : ATT_KIND_MASK)
+    kind == ATT_ORDINARY && return (kind, att_type(0), att & ATT_TRANSPOSE)
+    return (kind, att & ATT_TRIANGLE_MASK, att & ATT_TRANSPOSE)
+end
+function _storage_string(A::AASparseMatrix)
+    kind, tri, _ = _storage(A)
+    kind == ATT_ORDINARY && return "ordinary (both triangles)"
+    name = kind == ATT_SYMMETRIC ? "symmetric" : kind == ATT_HERMITIAN ? "Hermitian" : "triangular"
+    return "$name, $(tri == ATT_LOWER_TRIANGLE ? "lower" : "upper") triangle"
+end
+
 # The options of `f` updated with the keywords given (`nothing` keeps the stored value).
 # Callers store them only once libSparse has accepted them.
 function _symbolic_options_with(f::AAFactorization, order)
@@ -1294,8 +1310,8 @@ function _numeric_options_with(f::AAFactorization, scaling, pivot_tolerance, zer
     n = f._numeric_options
     pivot_tolerance === nothing || 0 <= pivot_tolerance <= 0.5 || throw(ArgumentError(
         "pivot_tolerance must be in [0, 0.5] (libSparse clamps it to that range), got $pivot_tolerance"))
-    zero_tolerance === nothing || zero_tolerance >= 0 || throw(ArgumentError(
-        "zero_tolerance must be nonnegative, got $zero_tolerance"))
+    zero_tolerance === nothing || 0 <= zero_tolerance < Inf || throw(ArgumentError(
+        "zero_tolerance must be finite and nonnegative, got $zero_tolerance"))
     return SparseNumericFactorOptions(n.control,
         something(scaling, n.scalingMethod), n.scaling,
         Float64(something(pivot_tolerance, n.pivotTolerance)),
@@ -1376,8 +1392,8 @@ function factor!(aa_fact::AAFactorization{T},
         # matrixObj.matrix holds raw pointers into the CSC buffers; keep the
         # owning wrapper alive across the factorization call.
         fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact.matrixObj.matrix, sfopts, nfopts)
-        aa_fact._symbolic_options, aa_fact._numeric_options = sfopts, nfopts
         if fact.status == SparseStatusOk
+            aa_fact._symbolic_options, aa_fact._numeric_options = sfopts, nfopts
             aa_fact._factorization = fact
         else
             # The factorization failed (e.g. singular matrix). Free whatever
@@ -1477,8 +1493,9 @@ end
 
 Recompute the numeric factorization stored in `f` using the values of `A`,
 **reusing the existing symbolic factorization** (the fill-reducing ordering and
-sparsity analysis). `A` must have the **same sparsity pattern** as the matrix
-`f` was originally factored from; only its numeric values may differ.
+sparsity analysis). `A` must have the **same sparsity pattern** and be stored the same way (both
+triangles, or the same one triangle of a symmetric or Hermitian matrix) as the
+matrix `f` was originally factored from; only its numeric values may differ.
 
 This is substantially cheaper than building a fresh [`AAFactorization`](@ref)
 whenever a matrix changes values but not structure — the common case in Newton
@@ -1534,13 +1551,19 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         "refactor! requires the same number of stored nonzeros (same sparsity " *
         "pattern): factored matrix has $(length(old._nzval)), new matrix has " *
         "$(length(A._nzval))"))
+    _storage(old) == _storage(A) || throw(ArgumentError(
+        "refactor! requires the new matrix to be stored as the factored one (ordinary, " *
+        "symmetric or Hermitian, and the same triangle): the factored matrix is " *
+        "$(_storage_string(old)), the new matrix is $(_storage_string(A))"))
 
     # The symbolic factorization's `attributes` field is zeroed, so the
     # Hermitian-vs-symmetric distinction (needed only for complex Cholesky/LDLT
     # refactor, which has dedicated Hermitian kernels) must come from the NEW
     # matrix `A`. Real Hermitian == symmetric, so real types stay :Symmetric.
-    family = (T <: Complex && ishermitian(A)) ? :Hermitian :
-             _refactor_family(aa_fact._factorization.symbolicFactorization.type)
+    # Only the Cholesky and LDLᵀ family has Hermitian kernels: a QR or LU of a
+    # Hermitian matrix keeps its own.
+    family = _refactor_family(aa_fact._factorization.symbolicFactorization.type)
+    family == :Symmetric && T <: Complex && ishermitian(A) && (family = :Hermitian)
     new_options = _numeric_options_with(aa_fact, scaling, pivot_tolerance, zero_tolerance)
     # The stored options are those libSparse applied to the current numeric factors
     # (they are stored only once applied), which its in-place refactorization keeps.

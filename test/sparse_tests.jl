@@ -1708,4 +1708,32 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test AA.inertia(f) == (positive = n, zero = 0, negative = 0)
         @test Matrix(H) * AA.solve(f, b) ≈ b rtol = tol
     end
+    @testset "refactor! guards: storage, QR of Hermitian storage, failed factor!" begin
+        AA = AppleAccelerate
+        n = 6
+        K = spdiagm(-1 => ones(n - 1), 0 => [(-1)^i * 3.0 for i in 1:n], 1 => ones(n - 1))
+        b = rand(n)
+        L = AASparseMatrix(tril(K), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE)
+        U = AASparseMatrix(triu(2K), AA.ATT_SYMMETRIC | AA.ATT_UPPER_TRIANGLE)
+        f = AA.factor(L, :ldlt)
+        # the other triangle has as many entries, but is a different matrix to libSparse
+        @test_throws ArgumentError AA.refactor!(f, U)
+        @test_throws ArgumentError AA.refactor!(f, U; pivot_tolerance = 0.3)
+        @test_throws ArgumentError AA.refactor!(f, AASparseMatrix(tril(K)))  # ordinary storage
+        @test Matrix(K) * AA.solve(f, b) ≈ b                               # left as it was
+        AA.refactor!(f, AASparseMatrix(tril(2K), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE))
+        @test 2 * Matrix(K) * AA.solve(f, b) ≈ b
+        # a QR of a complex matrix stored as Hermitian refactorizes as a QR
+        H = spdiagm(-1 => fill(1.0im, n - 1), 0 => fill(4.0 + 0im, n), 1 => fill(-1.0im, n - 1))
+        Hl = AASparseMatrix(tril(H), AA.ATT_HERMITIAN | AA.ATT_LOWER_TRIANGLE)
+        g = AA.factor(Hl, :qr)
+        AA.refactor!(g, AASparseMatrix(tril(2H), AA.ATT_HERMITIAN | AA.ATT_LOWER_TRIANGLE))
+        @test 2 * Matrix(H) * AA.solve(g, complex(b)) ≈ b
+        # options are kept only once a factorization succeeds
+        h = AA.AAFactorization(L)
+        @test_throws Exception AA.factor!(h, AA.SparseFactorizationCholesky; pivot_tolerance = 0.3)
+        @test h._numeric_options.pivotTolerance != 0.3
+        # an infinite zero tolerance makes every pivot zero
+        @test_throws ArgumentError AA.factor(L, :ldlt; zero_tolerance = Inf)
+    end
 end
