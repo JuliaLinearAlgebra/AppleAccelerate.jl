@@ -1728,6 +1728,9 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         N = copy(K); N[1, 2] += 1
         @test_throws "the matrix is neither" AA.factor(N, :cholesky)
         @test_throws "the matrix is neither" AA.factor(N, :ldlt)
+        # a rectangular one: DimensionMismatch, as LinearAlgebra's cholesky and ldlt throw
+        @test_throws DimensionMismatch AA.factor(sprand(6, 4, 0.5), :cholesky)
+        @test_throws DimensionMismatch AA.factor(sprand(6, 4, 0.5), :ldlt)
         # refactor! with a SparseMatrixCSC reads one triangle only, so it tests the values
         f = AA.factor(Symmetric(K, :L), :ldlt)
         U = copy(K); U[1, 2] += 5
