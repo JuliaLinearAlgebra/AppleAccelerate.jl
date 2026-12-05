@@ -315,8 +315,8 @@ so use `refactor!` directly for it.
 `nonzeros(A)` is the matrix's own value storage, in compressed-column order; for a
 symmetric matrix stored as one triangle, that of the triangle, in the order of
 `nonzeros(tril(S))` (or `triu`). Update it in place and call `refactor!(F)` without
-a matrix, which refactorizes the matrix `F` holds — the last one passed to
-`refactor!`, if any.
+a matrix, which refactorizes the matrix `F` holds — the last `AASparseMatrix` passed
+to `refactor!`, if any (a `SparseMatrixCSC` passed to it is copied).
 
 ```@example sparse
 using LinearAlgebra
@@ -469,6 +469,7 @@ AppleAccelerate.solve
 AppleAccelerate.solve!
 AppleAccelerate.refactor!
 AppleAccelerate.LinearAlgebra.issuccess(::AppleAccelerate.AAFactorization)
+AppleAccelerate.SparseArrays.nonzeros(::AppleAccelerate.AASparseMatrix)
 AppleAccelerate.AAPreconditioner
 AppleAccelerate.solve_workspace_size
 AppleAccelerate.subfactor

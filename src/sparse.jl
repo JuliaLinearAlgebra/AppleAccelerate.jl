@@ -1650,8 +1650,9 @@ triangles, or the same one triangle of a symmetric or Hermitian matrix) as the
 matrix `f` was originally factored from; only its numeric values may differ.
 
 Without `A`, `f` is refactorized from the current values of the matrix it holds:
-the matrix it was built from, or the last `A` passed to `refactor!`. Its values can
-be updated in place through `nonzeros`, without building a new matrix.
+the `AASparseMatrix` it was built from, or the last one passed to `refactor!` (a
+`SparseMatrixCSC` is copied into a new one, which `f` holds). Its values can be
+updated in place through `nonzeros`, without building a new matrix.
 
 This is substantially cheaper than building a fresh [`AAFactorization`](@ref)
 whenever a matrix changes values but not structure — the common case in Newton
