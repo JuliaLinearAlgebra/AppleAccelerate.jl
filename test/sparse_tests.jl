@@ -2025,10 +2025,12 @@ end
         # the views that libSparse factors correctly are still accepted
         for (X, D, kinds) in ((transpose(M), transpose(Matrix(A)), (:lu,)),
                               (adjoint(M), adjoint(Matrix(A)), (:qr,)),
-                              (adjoint(HM), Matrix(H), (:cholesky, :ldlt)),
-                              (transpose(CM), Matrix(C), (:ldlt,))), k in kinds
+                              (adjoint(HM), Matrix(H), (:cholesky, :ldlt))), k in kinds
             @test D * (AA.factor(X, k) \ b) ≈ b
         end
+        # (libSparse factors a complex symmetric matrix that is not Hermitian on macOS 26+)
+        AppleAccelerate.get_macos_version() >= v"26" &&
+            @test Matrix(C) * (AA.factor(transpose(CM), :ldlt) \ b) ≈ b
         # CholeskyAtA of adjoint(A) solves (Aᴴ)ᴴ Aᴴ x = A Aᴴ x = b
         G = Matrix(A) * Matrix(A)'
         @test G * AA.solve(AA.factor(adjoint(M), AA.SparseFactorizationCholeskyAtA), b) ≈ b
@@ -2130,7 +2132,8 @@ end
         @test_throws ArgumentError AA.factor(AASparseMatrix(tril(H), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE), :ldlt; order = AA.SparseOrderCOLAMD)
     end
 
-    something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"15.5" &&
+    # (libSparse factors a complex symmetric matrix that is not Hermitian on macOS 26+)
+    something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"26" &&
     @testset "inertia of a complex symmetric matrix" begin
         AA = AppleAccelerate
         C = spdiagm(-1 => fill(1.0im, 5), 0 => fill(4.0 + 1im, 6), 1 => fill(1.0im, 5))

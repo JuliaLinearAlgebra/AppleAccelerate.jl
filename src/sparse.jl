@@ -1652,8 +1652,7 @@ end
 
 # libSparse's LU factorizations of a transpose or an adjoint give wrong solutions for
 # several right-hand sides at once, and right ones for one at a time
-_by_column(::AAFactorization, ::AbstractVector) = false
-_by_column(f::AAFactorization, B::AbstractMatrix) =
+_by_column(f::AAFactorization, B::AbstractVecOrMat) =
     size(B, 2) > 1 && _refactor_family(_kind(f)) == :LU && _view(f.matrixObj) !== :none
 
 # x = A \ b, and in place, with the computed factorization `f` of A
