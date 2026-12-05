@@ -1417,11 +1417,23 @@ computed. A factorization that is already computed is left as is; use
 [`refactor!`](@ref) to recompute it (passing options to `factor!` then throws, as
 they would not apply).
 
-If the factorization fails (e.g. a Cholesky factorization of a matrix that is not
-positive definite), `factor!` throws, unless `check = false`: it then keeps the
-failed factorization, whose symbolic part [`refactor!`](@ref) can reuse once the
-values change, and `issuccess` returns `false`.
-Solving with a failed factorization throws. Invalid arguments always throw.
+If the factorization fails numerically, `factor!` throws the exception of the
+corresponding `LinearAlgebra` factorization, unless `check = false`:
+
+  - Cholesky (and CholeskyAtA) of a matrix that is not positive definite:
+    `PosDefException`;
+  - unpivoted LDLᵀ or LU with a zero pivot: `ZeroPivotException`;
+  - QR of a singular matrix, or any factorization of a structurally singular matrix:
+    `SingularException`.
+
+libSparse does not report where the factorization failed, so the index these
+exceptions hold is `0`. With `check = false`, `factor!` keeps the failed
+factorization instead, whose symbolic part [`refactor!`](@ref) can reuse once the
+values change, and `issuccess` returns `false`. Solving with a failed
+factorization throws the exception of its failure.
+
+Invalid arguments throw an `ArgumentError` (or a `DimensionMismatch`), even with
+`check = false`.
 
 $(_OPTIONS_DOC)
 
@@ -1446,7 +1458,7 @@ function factor!(aa_fact::AAFactorization{T},
             "not apply; pass the numeric options to refactor! instead"))
         # a factorization kept after a failure (check = false) is not recomputed either;
         # the solves call factor!, so this is also what makes them throw on one
-        check && _libsparse_throw(aa_fact._factorization.status, "kept")
+        check && _throw_failure(aa_fact._factorization, "factor")
     end
     if aa_fact._factorization.status == SparseYetToBeFactored
         sfopts = _symbolic_options_with(aa_fact, order)
@@ -1476,7 +1488,7 @@ function factor!(aa_fact::AAFactorization{T},
             # frees only a successful factorization; see `_release`.)
             _release(fact)
             # an argument error throws even with check = false
-            (check || !_recoverable(fact)) && _libsparse_throw(fact.status, "factor", message)
+            (check || !_recoverable(fact)) && _libsparse_throw(fact.status, "factor", kind, message)
         end
     end
     return aa_fact
@@ -1503,32 +1515,36 @@ for them; for LDLᵀ, [`inertia`](@ref) counts the zero pivots.
 """
 LinearAlgebra.issuccess(f::AAFactorization) = f._factorization.status == SparseStatusOk
 
-# Translate a libSparse status code into a typed Julia exception. SparseStatusOk
-# is a no-op so callers can write `_libsparse_throw(result.status, ...)` after
-# every libSparse call without branching. `message` is what libSparse reported
-# through its reportError callback.
+# Throw the exception for a libSparse status. SparseStatusOk is a no-op, so callers can
+# write `_libsparse_throw(result.status, ...)` after every libSparse call. `kind` is the
+# factorization kind, which selects the LinearAlgebra exception for a numerical
+# failure; `message` is what libSparse reported through its reportError callback.
 function _libsparse_throw(status::SparseStatus_t, op::AbstractString,
+                          kind::Union{SparseFactorization_t,Nothing} = nothing,
                           message::Union{String,Nothing} = nothing)
     status == SparseStatusOk && return
-    status == SparseMatrixIsSingular &&
-        throw(LinearAlgebra.SingularException(0))
+    status == SparseMatrixIsSingular && throw(LinearAlgebra.SingularException(0))
+    if status == SparseStatusFailed
+        kind in (SparseFactorizationCholesky, SparseFactorizationCholeskyAtA) &&
+            throw(LinearAlgebra.PosDefException(0))
+        kind in (SparseFactorizationLDLTUnpivoted, SparseFactorizationLUUnpivoted) &&
+            throw(LinearAlgebra.ZeroPivotException(0))
+    end
     detail = message === nothing ? "" : ": $message"
     status == SparseParameterError && throw(ArgumentError(
         "libSparse $(op) failed: parameter error" *
         (message === nothing ? " (possibly: the matrix lacks the properties required " *
          "by this factorization, or the factorization is unavailable on this macOS " *
          "version)" : detail)))
-    # a factorization kept with check = false, used by factor! or a solve
-    op == "kept" &&
-        error("cannot solve with a failed factorization (issuccess(f) is false); " *
-              "refactorize it with new values through refactor! first")
-    status == SparseStatusFailed &&
-        error("libSparse $(op) failed (check that the matrix has the correct " *
-              "properties for this factorization)$(detail)")
-    status == SparseInternalError &&
-        error("libSparse $(op) failed: internal error$(detail)")
+    status == SparseStatusFailed && error("libSparse $(op) failed$(detail)")
+    status == SparseInternalError && error("libSparse $(op) failed: internal error$(detail)")
     error("libSparse $(op) failed: status=$(status)$(detail)")
 end
+
+# the exception for the failure of the factorization `f`
+_throw_failure(f::SparseOpaqueFactorization, op::AbstractString,
+               message::Union{String,Nothing} = nothing) =
+    _libsparse_throw(f.status, op, f.symbolicFactorization.type, message)
 
 """
     solve(f::AAFactorization, b::StridedVecOrMat)
@@ -1707,7 +1723,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         if !(new_fact.status == SparseStatusOk || _recoverable(new_fact))
             # an argument error: keep the current factorization
             _release(new_fact)
-            _libsparse_throw(new_fact.status, "refactor", message)
+            _throw_failure(new_fact, "refactor", message)
         end
         _release(old_fact)
     end
@@ -1719,7 +1735,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     # the factorization reflects.
     aa_fact.matrixObj = A
     # an argument error throws even with check = false
-    (check || !_recoverable(new_fact)) && _libsparse_throw(new_fact.status, "refactor", message)
+    (check || !_recoverable(new_fact)) && _throw_failure(new_fact, "refactor", message)
     return aa_fact
 end
 
@@ -2444,7 +2460,7 @@ function update_partial_lu!(f::AAFactorization{T},
         _update_partial_lu!(fref, idx, A_new.matrix)
     end
     newfac = fref[]
-    _libsparse_throw(newfac.status, "update_partial_lu", _take_reported_error())
+    _throw_failure(newfac, "update_partial_lu", _take_reported_error())
     f._factorization = newfac
     f.matrixObj = A_new
     return f

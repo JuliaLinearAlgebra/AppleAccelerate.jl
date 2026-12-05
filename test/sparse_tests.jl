@@ -220,9 +220,20 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
                 AA.SparseParameterError, "factor")
             @test_throws ErrorException AA._libsparse_throw(
                 AA.SparseStatusFailed, "factor")
+            # a numerical failure throws the exception of the LinearAlgebra factorization
+            @test_throws PosDefException AA._libsparse_throw(
+                AA.SparseStatusFailed, "factor", AA.SparseFactorizationCholesky)
+            @test_throws PosDefException AA._libsparse_throw(
+                AA.SparseStatusFailed, "factor", AA.SparseFactorizationCholeskyAtA)
+            @test_throws ZeroPivotException AA._libsparse_throw(
+                AA.SparseStatusFailed, "factor", AA.SparseFactorizationLDLTUnpivoted)
+            @test_throws ZeroPivotException AA._libsparse_throw(
+                AA.SparseStatusFailed, "factor", AA.SparseFactorizationLUUnpivoted)
+            @test_throws SingularException AA._libsparse_throw(
+                AA.SparseMatrixIsSingular, "factor", AA.SparseFactorizationCholesky)
             # the message libSparse reported
             @test_throws "libSparse factor failed: parameter error: bad" AA._libsparse_throw(
-                AA.SparseParameterError, "factor", "bad")
+                AA.SparseParameterError, "factor", nothing, "bad")
             @test_throws ErrorException AA._libsparse_throw(
                 AA.SparseInternalError, "factor")
             # Unknown / unmapped status falls through to the generic branch.
@@ -380,8 +391,8 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
                 factor!(f)
             catch err1
             end
-            @test err1 isa SingularException ||
-                  occursin("singular", lowercase(sprint(showerror, err1)))
+            # structurally singular
+            @test err1 isa SingularException
 
             err2 = nothing
             temp = sprand(N, N, 0.5)
@@ -393,12 +404,7 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
                 factor!(f, AppleAccelerate.SparseFactorizationCholesky)
             catch err2
             end
-            # Cholesky of a non-positive-definite matrix must raise, and the
-            # error should actually describe a factorization/property failure
-            # rather than being any arbitrary exception.
-            @test err2 isa Exception
-            @test occursin(r"properties|singular|factoriz|parameter|positive",
-                           lowercase(sprint(showerror, err2)))
+            @test err2 isa PosDefException
 
             err3 = nothing
             nonSymmetric = sparse(temp*temp' + diagm(rand(N)) + singular)
@@ -1668,7 +1674,7 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test Matrix(P) * AA.solve(c, b) ≈ b rtol = tol
         # a refactorization with new options that fails throws, and stores the failure,
         # since libSparse has replaced the numeric factors; refactor! recovers from it
-        @test_throws ErrorException AA.refactor!(c, -P; zero_tolerance = 1e-10)
+        @test_throws PosDefException AA.refactor!(c, -P; zero_tolerance = 1e-10)
         @test !issuccess(c)
         AA.refactor!(c, P)
         @test AA.numeric_options(c).zeroTolerance == 1e-10
@@ -1777,21 +1783,20 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         b = rand(T, n)
         tol = T == Float32 ? 1e-4 : 1e-10
         # check = true (the default) throws, as before
-        @test_throws ErrorException AA.factor(Nd, :cholesky)
+        @test_throws PosDefException AA.factor(Nd, :cholesky)
         # check = false keeps the failed factorization
         f = AA.factor(Nd, :cholesky; check = false)
         @test !issuccess(f)
-        # every way of using it throws
-        @test_throws ErrorException AA.solve(f, b)
-        @test_throws "issuccess(f) is false" AA.solve(f, b)
-        @test_throws ErrorException AA.solve!(f, copy(b))
-        @test_throws ErrorException f \ b
-        @test_throws ErrorException ldiv!(f, copy(b))
-        @test_throws ErrorException ldiv!(similar(b), f, b)
-        @test_throws ErrorException AA.factor!(f)            # check = true: it is not recomputed
+        # every way of using it throws the exception of its failure
+        @test_throws PosDefException AA.solve(f, b)
+        @test_throws PosDefException AA.solve!(f, copy(b))
+        @test_throws PosDefException f \ b
+        @test_throws PosDefException ldiv!(f, copy(b))
+        @test_throws PosDefException ldiv!(similar(b), f, b)
+        @test_throws PosDefException AA.factor!(f)            # check = true: it is not recomputed
         @test AA.factor!(f; check = false) === f
         @test_throws ArgumentError AA.numeric_options(f)
-        @test_throws ErrorException AA.subfactor(f, AA.SparseSubfactorL)
+        @test_throws PosDefException AA.subfactor(f, AA.SparseSubfactorL)
         # the kind check of the LinearAlgebra spellings still applies
         @test_throws ArgumentError lu!(f, P)
         @test_throws ArgumentError ldlt!(f, P)
@@ -1805,7 +1810,7 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test AA.refactor!(f, Nd; check = false) === f
         @test !issuccess(f)
         AA.refactor!(f, P)
-        @test_throws ErrorException AA.refactor!(f, Nd)
+        @test_throws PosDefException AA.refactor!(f, Nd)
         @test !issuccess(f)
         AA.refactor!(f, P; check = false)
         @test issuccess(f)
@@ -1847,8 +1852,10 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test issuccess(q)
         @test Matrix(R) * AA.solve(q, b) ≈ b rtol = tol
         # unpivoted LDLᵀ reports a zero pivot
+        @test_throws ZeroPivotException AA.factor(D, AA.SparseFactorizationLDLTUnpivoted)
         u = AA.factor(D, AA.SparseFactorizationLDLTUnpivoted; check = false)
         @test !issuccess(u)
+        @test_throws ZeroPivotException AA.solve(u, b)
         AA.refactor!(u, R)
         @test issuccess(u)
         @test Matrix(R) * AA.solve(u, b) ≈ b rtol = tol
