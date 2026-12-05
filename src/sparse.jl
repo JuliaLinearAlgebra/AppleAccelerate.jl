@@ -183,9 +183,10 @@ SparseNumericFactorOptions(T::Type) = SparseNumericFactorOptions(
     eps(real(T))*1e-4
 )
 
-# malloc and free must be valid function pointers: libSparse's inline glue calls them
-# without a null check. The defaults are the system's, as in Apple's
-# `_SparseDefaultSymbolicFactorOptions` (see `SparseSymbolicFactorOptions()`).
+# malloc and free must be valid function pointers: although Solve.h says that NULL
+# selects the system allocator, libSparse calls them without a null check (a NULL
+# malloc segfaults in the first factorization). The defaults are the system's, as in
+# Apple's `_SparseDefaultSymbolicFactorOptions` (see `SparseSymbolicFactorOptions()`).
 struct SparseSymbolicFactorOptions
     control::SparseControl_t
     orderMethod::SparseOrder_t
@@ -220,8 +221,10 @@ SparseSymbolicFactorOptions() = SparseSymbolicFactorOptions(
     C_NULL,
     # C's own malloc/free: libSparse calls them from its worker threads, where a Julia
     # @cfunction would have to join the runtime and can wait on a GC forever
-    cglobal(:malloc),
-    cglobal(:free),
+    # (looked up in libSystem itself, so that no other library loaded in the process
+    # that exports these names can be picked instead)
+    cglobal((:malloc, "/usr/lib/libSystem.B.dylib")),
+    cglobal((:free, "/usr/lib/libSystem.B.dylib")),
     @cfunction(_report_error, Cvoid, (Cstring, ))
 )
 
