@@ -1168,14 +1168,13 @@ end
 # returns an AAFactorization containing A and a dummy "yet-to-be-factored" factorization.
 function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
     obj = AAFactorization(A, SparseOpaqueFactorization(T))
-    function cleanup(aa_fact)
+    return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
         if !(aa_fact._factorization.status in (SparseYetToBeFactored,
                                                             SparseStatusReleased))
             SparseCleanup(aa_fact._factorization)
         end
     end
-    return finalizer(cleanup, obj)
 end
 
 LinearAlgebra.factorize(A::AASparseMatrix{T}) where T<:vTypes = AAFactorization(A)

@@ -28,7 +28,10 @@ mutable struct DFTSetup{T}
 
     function DFTSetup(T::DataType, setup::Ptr{Cvoid}, direction::Int, length::Int)
         dftsetup = new{T}(setup, direction, length)
-        finalizer(_destroy_dftsetup, dftsetup)
+        finalizer(dftsetup) do s
+            T === Float32 ? LibAccelerate.vDSP_DFT_DestroySetup(s.setup) :
+                            LibAccelerate.vDSP_DFT_DestroySetupD(s.setup)
+        end
         dftsetup
     end
 end
@@ -42,7 +45,10 @@ mutable struct Biquad{T}
 
     function Biquad(T::DataType, setup::Ptr{Cvoid}, sections::Int)
         biquadsetup = new{T}(setup, sections)
-        finalizer(_destroy_biquad, biquadsetup)
+        finalizer(biquadsetup) do b
+            T === Float32 ? LibAccelerate.vDSP_biquad_DestroySetup(b.setup) :
+                            LibAccelerate.vDSP_biquad_DestroySetupD(b.setup)
+        end
         biquadsetup
     end
 end
@@ -192,12 +198,6 @@ for (T, suff, Dsuff) in ((Float64, "D", "D"), (Float32, "", ""))
             return result
         end
     end
-
-    @eval begin
-        function _destroy_biquad(biquad::Biquad{$T})
-            LibAccelerate.$(Symbol(string("vDSP_biquad_DestroySetup", Dsuff)))(biquad.setup)
-        end
-    end
 end
 
 # Backward-compatible method: biquadcreate(::Vector{Float64}, ::Int) defaults to Float64
@@ -240,7 +240,10 @@ mutable struct BiquadMulti{T}
 
     function BiquadMulti(T::DataType, setup::Ptr{Cvoid}, channels::Int, sections::Int)
         obj = new{T}(setup, channels, sections)
-        finalizer(_destroy_biquadm, obj)
+        finalizer(obj) do b
+            T === Float32 ? LibAccelerate.vDSP_biquadm_DestroySetup(b.setup) :
+                            LibAccelerate.vDSP_biquadm_DestroySetupD(b.setup)
+        end
         obj
     end
 end
@@ -281,10 +284,6 @@ for (T, suff, Dsuff) in ((Float32, "", ""), (Float64, "D", "D"))
                 LibAccelerate.$(Symbol(string("vDSP_biquadm", suff)))(setup.setup,xptrs,1,yptrs,1,numelem)
             end
             return Y
-        end
-
-        function _destroy_biquadm(setup::BiquadMulti{$T})
-            LibAccelerate.$(Symbol(string("vDSP_biquadm_DestroySetup", Dsuff)))(setup.setup)
         end
     end
 end
@@ -802,9 +801,6 @@ Wraps [`vDSP_DFT_DestroySetup`](https://developer.apple.com/documentation/accele
 """
 plan_destroy(setup::DFTSetup) = finalize(setup)
 
-_destroy_dftsetup(setup::DFTSetup{Float32}) = LibAccelerate.vDSP_DFT_DestroySetup(setup.setup)
-_destroy_dftsetup(setup::DFTSetup{Float64}) = LibAccelerate.vDSP_DFT_DestroySetupD(setup.setup)
-
 # --- Complex DFT (non-power-of-2 support) ---
 
 """
@@ -926,14 +922,14 @@ mutable struct FFTSetup{T}
         plan = Ptr{Cvoid}(LibAccelerate.vDSP_create_fftsetupD(log2n, radix))
         plan == C_NULL && error("vDSP_create_fftsetupD failed (log2n=$log2n, radix=$radix)")
         setup = new{Float64}(plan, log2n)
-        finalizer(_destroy_fftsetup, setup)
+        finalizer(s -> LibAccelerate.vDSP_destroy_fftsetupD(s.plan), setup)
         setup
     end
     function FFTSetup{Float32}(::Val{:raw}, log2n::Integer, radix::Integer)
         plan = Ptr{Cvoid}(LibAccelerate.vDSP_create_fftsetup(log2n, radix))
         plan == C_NULL && error("vDSP_create_fftsetup failed (log2n=$log2n, radix=$radix)")
         setup = new{Float32}(plan, log2n)
-        finalizer(_destroy_fftsetup, setup)
+        finalizer(s -> LibAccelerate.vDSP_destroy_fftsetup(s.plan), setup)
         setup
     end
 end
@@ -979,9 +975,6 @@ function plan_fft(x::StridedMatrix{Complex{T}}) where T <: Union{Float32, Float6
 end
 
 destroy_fftsetup(setup::FFTSetup) = finalize(setup)
-
-_destroy_fftsetup(setup::FFTSetup{Float64}) = LibAccelerate.vDSP_destroy_fftsetupD(setup.plan)
-_destroy_fftsetup(setup::FFTSetup{Float32}) = LibAccelerate.vDSP_destroy_fftsetup(setup.plan)
 
 # --- Global setup caches for the convenience (no-plan) API ---
 #
@@ -2720,13 +2713,13 @@ mutable struct InterleavedDFTSetup{T}
 
     function InterleavedDFTSetup{T}(setup::Ptr{Cvoid}, length::Int, direction::Int) where {T}
         obj = new{T}(setup, length, direction)
-        finalizer(_destroy_interleaved_dft, obj)
+        finalizer(obj) do s
+            T === Float32 ? LibAccelerate.vDSP_DFT_Interleaved_DestroySetup(s.setup) :
+                            LibAccelerate.vDSP_DFT_Interleaved_DestroySetupD(s.setup)
+        end
         obj
     end
 end
-
-_destroy_interleaved_dft(s::InterleavedDFTSetup{Float32}) = LibAccelerate.vDSP_DFT_Interleaved_DestroySetup(s.setup)
-_destroy_interleaved_dft(s::InterleavedDFTSetup{Float64}) = LibAccelerate.vDSP_DFT_Interleaved_DestroySetupD(s.setup)
 
 """
     plan_dft_interleaved(n::Integer, direction::Integer, ::Type{T}=Float32)
