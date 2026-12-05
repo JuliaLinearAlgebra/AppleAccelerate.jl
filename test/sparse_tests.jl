@@ -1865,6 +1865,28 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
         @test AA.inertia(t) == (positive = n - 1, zero = 1, negative = 0)
     end
 
+    @testset "check = false: structurally singular $T" for T in (Float32, Float64)
+        AA = AppleAccelerate
+        n = 10
+        b = rand(T, n)
+        S = SparseMatrixCSC{T,Int64}(spdiagm(0 => ones(T, n)))
+        S[:, 3] .= 0
+        dropzeros!(S)                                   # column 3 is empty
+        # libSparse reports it through its error callback, and returns
+        @test_throws SingularException AA.factor(S, :lu)
+        @test AA._take_reported_error() === nothing
+        f = AA.factor(S, :lu; check = false)
+        @test !issuccess(f)
+        @test_throws SingularException AA.solve(f, b)
+        @test_throws SingularException f \ b
+        # there is no symbolic factorization to reuse
+        @test_throws "structurally singular" AA.refactor!(f, S)
+        # the same for QR
+        q = AA.factor(S, :qr; check = false)
+        @test !issuccess(q)
+        @test_throws SingularException AA.solve(q, b)
+    end
+
     something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"15.5" &&
     @testset "check = false: complex Hermitian Cholesky $T" for T in (ComplexF32, ComplexF64)
         AA = AppleAccelerate

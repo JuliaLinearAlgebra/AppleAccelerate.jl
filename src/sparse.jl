@@ -1428,9 +1428,10 @@ corresponding `LinearAlgebra` factorization, unless `check = false`:
 
 libSparse does not report where the factorization failed, so the index these
 exceptions hold is `0`. With `check = false`, `factor!` keeps the failed
-factorization instead, whose symbolic part [`refactor!`](@ref) can reuse once the
-values change, and `issuccess` returns `false`. Solving with a failed
-factorization throws the exception of its failure.
+factorization instead, and `issuccess` returns `false`; [`refactor!`](@ref) can
+reuse its symbolic part once the values change, except for a structurally singular
+matrix, which has none (build a new factorization with [`factor`](@ref)). Solving
+with a failed factorization throws the exception of its failure.
 
 Invalid arguments throw an `ArgumentError` (or a `DimensionMismatch`), even with
 `check = false`.
@@ -1477,9 +1478,9 @@ function factor!(aa_fact::AAFactorization{T},
         # owning wrapper alive across the factorization call.
         fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact.matrixObj.matrix, sfopts, nfopts)
         message = _take_reported_error()
-        if fact.status == SparseStatusOk || (!check && _recoverable(fact))
-            # with check = false, a failed numeric factorization is kept: its symbolic
-            # factorization stays valid for refactor!
+        if fact.status == SparseStatusOk || (!check && _numerical_failure(fact))
+            # with check = false, a failed factorization is kept; its symbolic
+            # factorization, if any, stays valid for refactor!
             aa_fact._symbolic_options, aa_fact._numeric_options = sfopts, nfopts
             aa_fact._factorization = fact
         else
@@ -1487,8 +1488,7 @@ function factor!(aa_fact::AAFactorization{T},
             # factor! retries instead of reusing a broken factorization. (_release
             # frees only a successful factorization; see `_release`.)
             _release(fact)
-            # an argument error throws even with check = false
-            (check || !_recoverable(fact)) && _libsparse_throw(fact.status, "factor", kind, message)
+            _libsparse_throw(fact.status, "factor", kind, message)
         end
     end
     return aa_fact
@@ -1499,8 +1499,10 @@ end
 _has_numeric(f::SparseOpaqueFactorization) =
     f.symbolicFactorization.status == SparseStatusOk && f.numericFactorization != C_NULL
 
-# a failed numeric factorization that refactor! can recompute, as opposed to an argument error
-_recoverable(f::SparseOpaqueFactorization) = _has_numeric(f) && f.status != SparseParameterError
+# a failure of the matrix's values or structure that `check = false` keeps, as opposed to
+# an argument error or an internal error
+_numerical_failure(f::SparseOpaqueFactorization) =
+    f.status == SparseStatusFailed || f.status == SparseMatrixIsSingular
 
 """
     issuccess(f::AAFactorization) -> Bool
@@ -1664,9 +1666,12 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         "SparseScalingHungarianScalingAndOrdering also orders the matrix, so " *
         "refactor! cannot use it"))
     status = aa_fact._factorization.status
-    _has_numeric(aa_fact._factorization) || throw(ArgumentError(
+    status == SparseYetToBeFactored && throw(ArgumentError(
         "refactor! requires an already-computed factorization; call factor! or " *
-        "solve first (current status: $status)"))
+        "solve first"))
+    _has_numeric(aa_fact._factorization) || throw(ArgumentError(
+        "the failed factorization ($status) has no symbolic factorization to reuse " *
+        "(the matrix is structurally singular); build a new factorization with factor"))
     old = aa_fact.matrixObj
     size(old) == size(A) || throw(DimensionMismatch(
         "refactor! requires matching dimensions: factored matrix is $(size(old)), " *
@@ -1720,7 +1725,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         new_fact = GC.@preserve A SparseFactor(old_fact.symbolicFactorization, A.matrix,
                                                new_options)
         message = _take_reported_error()
-        if !(new_fact.status == SparseStatusOk || _recoverable(new_fact))
+        if !(new_fact.status == SparseStatusOk || _numerical_failure(new_fact))
             # an argument error: keep the current factorization
             _release(new_fact)
             _throw_failure(new_fact, "refactor", message)
@@ -1735,7 +1740,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     # the factorization reflects.
     aa_fact.matrixObj = A
     # an argument error throws even with check = false
-    (check || !_recoverable(new_fact)) && _throw_failure(new_fact, "refactor", message)
+    (check || !_numerical_failure(new_fact)) && _throw_failure(new_fact, "refactor", message)
     return aa_fact
 end
 
