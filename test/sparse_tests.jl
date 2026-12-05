@@ -1724,6 +1724,10 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
             err = try AA.factor(AASparseMatrix(K), kind); nothing catch e; e end
             @test err isa ArgumentError && occursin("Symmetric(S, :L)", sprint(showerror, err))
         end
+        # a SparseMatrixCSC that is not symmetric: say so
+        N = copy(K); N[1, 2] += 1
+        @test_throws "the matrix is neither" AA.factor(N, :cholesky)
+        @test_throws "the matrix is neither" AA.factor(N, :ldlt)
         # refactor! with a SparseMatrixCSC reads one triangle only, so it tests the values
         f = AA.factor(Symmetric(K, :L), :ldlt)
         U = copy(K); U[1, 2] += 5
