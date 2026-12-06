@@ -2163,4 +2163,20 @@ end
         AA.update_partial_lu!(f, [(1, 2)], AASparseMatrix(A2))
         @test Matrix(A2) * AA.solve(f, b) ≈ b
     end
+
+    @testset "in-place solves allocate nothing" begin
+        AA = AppleAccelerate
+        A = sprand(MersenneTwister(7), 30, 30, 0.1) + 10I
+        S = A + A'
+        for (M, kind) in ((A, :lu), (S, :ldlt), (S, :cholesky), (A, :qr))
+            f = AA.factor(AASparseMatrix(M), kind)
+            b, B = rand(30), rand(30, 2)
+            ws = Vector{UInt8}(undef, AA.solve_workspace_size(f, 2))
+            ldiv!(f, b); ldiv!(f, B); solve!(f, b, ws); solve!(f, B, ws)
+            @test (@allocated ldiv!(f, b)) == 0
+            @test (@allocated ldiv!(f, B)) == 0
+            @test (@allocated solve!(f, b, ws)) == 0
+            @test (@allocated solve!(f, B, ws)) == 0
+        end
+    end
 end
