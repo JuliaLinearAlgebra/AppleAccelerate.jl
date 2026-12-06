@@ -317,6 +317,15 @@ function Base.unsafe_convert(::Type{DenseMatrix{T}}, m::StridedMatrix{T}) where 
     return DenseMatrix{T}(size(m)..., stride(m, 2), ATT_ORDINARY, pointer(m))
 end
 
+# a vector as a one-column matrix, for the libSparse calls that take only matrices (a
+# reshape would allocate)
+Base.cconvert(::Type{DenseMatrix{T}}, v::StridedVector{T}) where T<:vTypes = v
+
+function Base.unsafe_convert(::Type{DenseMatrix{T}}, v::StridedVector{T}) where T<:vTypes
+    stride(v, 1) == 1 || throw(ArgumentError("Stride of first dimension must be 1"))
+    return DenseMatrix{T}(length(v), 1, length(v), ATT_ORDINARY, pointer(v))
+end
+
 Base.cconvert(::Type{DenseVector{T}}, v::StridedVector{T}) where T<:vTypes = v
 
 function Base.unsafe_convert(::Type{DenseVector{T}}, v::StridedVector{T}) where T<:vTypes
@@ -1640,8 +1649,12 @@ end
 function _solving(solve::F, f::AAFactorization, args::Vararg{Any,N}) where {F,N}
     GC.@preserve f begin
         if _kind(f) == SparseFactorizationQR
-            lock(f._solve_lock) do
+            # lock and unlock rather than a closure, which would allocate on every solve
+            lock(f._solve_lock)
+            try
                 solve(f._factorization, args...)
+            finally
+                unlock(f._solve_lock)
             end
         else
             solve(f._factorization, args...)
@@ -2292,11 +2305,11 @@ const _SOLVE_WS_SYMS = Dict(
                    :_Z11SparseSolve40SparseOpaqueFactorization_Complex_Double26DenseMatrix_Complex_DoublePv),
 )
 for (T, (outsym, insym)) in _SOLVE_WS_SYMS
-    @eval _solve_ws!(f::SparseOpaqueFactorization{$T}, B::StridedMatrix{$T},
-            X::StridedMatrix{$T}, ws::Vector{UInt8}) =
+    @eval _solve_ws!(f::SparseOpaqueFactorization{$T}, B::StridedVecOrMat{$T},
+            X::StridedVecOrMat{$T}, ws::Vector{UInt8}) =
         GC.@preserve ws (@ccall LIBSPARSE.$outsym(f::SparseOpaqueFactorization{$T},
             B::DenseMatrix{$T}, X::DenseMatrix{$T}, pointer(ws)::Ptr{Cvoid})::Cvoid)
-    @eval _solve_ws!(f::SparseOpaqueFactorization{$T}, XB::StridedMatrix{$T},
+    @eval _solve_ws!(f::SparseOpaqueFactorization{$T}, XB::StridedVecOrMat{$T},
             ws::Vector{UInt8}) =
         GC.@preserve ws (@ccall LIBSPARSE.$insym(f::SparseOpaqueFactorization{$T},
             XB::DenseMatrix{$T}, pointer(ws)::Ptr{Cvoid})::Cvoid)
@@ -2341,19 +2354,17 @@ output (square systems only).
 function solve!(aa_fact::AAFactorization{T}, b::StridedVecOrMat{T},
                 x::StridedVecOrMat{T}, workspace::Vector{UInt8}) where {T<:vTypes}
     _check_factored(aa_fact)
-    rows, cols = _check_solve_dims(aa_fact, b, x)
+    _check_solve_dims(aa_fact, b, x)
     nrhs = b isa AbstractVector ? 1 : size(b, 2)
     _check_workspace(aa_fact, workspace, nrhs)
-    # (a reshaped strided array that is not a StridedMatrix has no libSparse method either)
-    B = reshape(b, rows, nrhs)::StridedMatrix{T}
-    X = reshape(x, cols, nrhs)::StridedMatrix{T}
-    if _by_column(aa_fact, B)
+    # (a vector goes to libSparse as a one-column matrix)
+    if _by_column(aa_fact, b)
         for j in 1:nrhs
-            Bj, Xj = view(B, :, j:j), view(X, :, j:j)
-            _solving(_solve_ws!, aa_fact, Bj, Xj, workspace)
+            bj, xj = view(b, :, j:j), view(x, :, j:j)
+            _solving(_solve_ws!, aa_fact, bj, xj, workspace)
         end
     else
-        _solving(_solve_ws!, aa_fact, B, X, workspace)
+        _solving(_solve_ws!, aa_fact, b, x, workspace)
     end
     return x
 end
@@ -2363,17 +2374,15 @@ function solve!(aa_fact::AAFactorization{T}, xb::StridedVecOrMat{T},
     _check_factored(aa_fact)
     m, n = size(aa_fact.matrixObj)
     m == n || throw(ArgumentError("an in-place workspace solve requires a square system"))
-    _, cols = _check_solve_dims(aa_fact, xb)
+    _check_solve_dims(aa_fact, xb)
     nrhs = xb isa AbstractVector ? 1 : size(xb, 2)
     _check_workspace(aa_fact, workspace, nrhs)
-    XB = reshape(xb, cols, nrhs)::StridedMatrix{T}
-    if _by_column(aa_fact, XB)
+    if _by_column(aa_fact, xb)
         for j in 1:nrhs
-            XBj = view(XB, :, j:j)
-            _solving(_solve_ws!, aa_fact, XBj, workspace)
+            _solving(_solve_ws!, aa_fact, view(xb, :, j:j), workspace)
         end
     else
-        _solving(_solve_ws!, aa_fact, XB, workspace)
+        _solving(_solve_ws!, aa_fact, xb, workspace)
     end
     return xb
 end
