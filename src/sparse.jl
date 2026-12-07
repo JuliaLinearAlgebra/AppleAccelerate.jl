@@ -103,6 +103,16 @@ const SparseFactorizationFailed = SparseStatusFailed
     SparseDefaultControl = Integer(LibAccelerate.SparseDefaultControl)
 end
 
+# Interpolating an enum value into a message prints its name, which Base looks up in a
+# Dict through runtime dispatch, which `juliac --trim` cannot compile. The package's
+# enums print their names from a table built here instead.
+function _print_enum(io::IO, x, names)
+    for (v, name) in names
+        v == x && return print(io, name)
+    end
+    return print(io, Integer(x))
+end
+
 # Julia can't represent C bitfields directly, so we work at the bit level: define
 # constants and shift to appropriate offsets. In the header, 2 separate structs:
 # SparseAttributes_t and SparseAttributesComplex_t, but similar enough to treat together.
@@ -1305,13 +1315,17 @@ mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
     # serializes the solves of a QR factorization, which give wrong results when they run
     # concurrently (see `_solving`)
     const _solve_lock::ReentrantLock
+    # passed to libSparse's in-place refactorization, kept so that it allocates nothing
+    const _factorization_ref::Base.RefValue{SparseOpaqueFactorization{T}}
+    const _numeric_options_ref::Base.RefValue{SparseNumericFactorOptions}
 end
 
 # returns an AAFactorization containing A and a dummy "yet-to-be-factored" factorization.
 function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
     obj = AAFactorization(A, SparseOpaqueFactorization(T),
                           SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T), UInt8[],
-                          ReentrantLock())
+                          ReentrantLock(), Ref(SparseOpaqueFactorization(T)),
+                          Ref(SparseNumericFactorOptions(T)))
     return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
         _release(aa_fact._factorization)
@@ -1992,8 +2006,10 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     if issuccess(aa_fact) &&
             (new_options.scalingMethod, new_options.pivotTolerance, new_options.zeroTolerance) ==
             (stored.scalingMethod, stored.pivotTolerance, stored.zeroTolerance)
-        nfopts = Ref(new_options)
-        factref = Ref(aa_fact._factorization)
+        nfopts = aa_fact._numeric_options_ref
+        nfopts[] = new_options
+        factref = aa_fact._factorization_ref
+        factref[] = aa_fact._factorization
         GC.@preserve A begin
             _sparse_refactor!(factref, A.matrix, nfopts, Val(family), aa_fact._workspace)
         end
@@ -2266,6 +2282,12 @@ _iter_method(::Val{:lsmr},  o::SparseLSMROptions)  = SparseIterativeMethod(Cint(
     SparseIterativeParameterError = Integer(LibAccelerate.SparseIterativeParameterError)
     SparseIterativeIllConditioned = Integer(LibAccelerate.SparseIterativeIllConditioned)
     SparseIterativeInternalError = Integer(LibAccelerate.SparseIterativeInternalError)
+end
+
+for E in (SparseFactorization_t, SparseOrder_t,
+          SparseScaling_t, SparseStatus_t, SparseControl_t, SparseIterativeStatus_t)
+    names = Tuple(v => String(Symbol(v)) for v in instances(E))
+    @eval Base.print(io::IO, x::$E) = _print_enum(io, x, $names)
 end
 
 # ============================================================
