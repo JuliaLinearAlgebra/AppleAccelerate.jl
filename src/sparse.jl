@@ -1670,6 +1670,32 @@ for them; for LDLᵀ, [`inertia`](@ref) counts the zero pivots.
 """
 LinearAlgebra.issuccess(f::AAFactorization) = f._factorization.status == SparseStatusOk
 
+"""
+    is_factored(f::AAFactorization) -> Bool
+
+Whether `f` has been factorized, with [`factor!`](@ref) or a solve: then
+[`refactor!`](@ref) recomputes it, and `factor!` leaves it as is. A factorization that
+failed with `check = false` is factorized too;
+[`issuccess`](@ref LinearAlgebra.issuccess(::AAFactorization)) tells whether it
+succeeded.
+"""
+is_factored(f::AAFactorization) = f._factorization.status != SparseYetToBeFactored
+
+"""
+    has_inertia(kind) -> Bool
+
+Whether a factorization of kind `kind` (a `SparseFactorization_t`, or a `Symbol` as
+[`factor`](@ref) takes) tells the inertia of the factored matrix through
+[`inertia`](@ref): Cholesky (once it succeeds, the matrix is positive definite), and
+LDLᵀ with threshold partial pivoting (`SparseFactorizationLDLTTPP`, which `:ldlt` and
+`SparseFactorizationLDLT` resolve to). It depends on the kind only, so it can be asked
+before factorizing. `inertia` still throws for a factorization that failed, and for a
+complex symmetric (not Hermitian) matrix, which has no inertia.
+"""
+has_inertia(kind::SparseFactorization_t) =
+    kind in (SparseFactorizationCholesky, SparseFactorizationLDLT, SparseFactorizationLDLTTPP)
+has_inertia(kind::Symbol) = has_inertia(_factor_kind(kind))
+
 # Throw the exception for a libSparse status. SparseStatusOk is a no-op, so callers can
 # write `_libsparse_throw(result.status, ...)` after every libSparse call. `kind` is the
 # factorization kind, which selects the LinearAlgebra exception for a numerical
@@ -2972,7 +2998,9 @@ definiteness or counting eigenvalues below a shift
 libSparse only reports inertia for the threshold-partial-pivoting variant,
 `SparseFactorizationLDLTTPP`. That is what the default `:ldlt` /
 `SparseFactorizationLDLT` resolves to; the `Unpivoted` and `SBK` variants throw an
-`ArgumentError`.
+`ArgumentError`. A successful Cholesky factorization has the inertia of a positive
+definite matrix, `(positive = n, zero = 0, negative = 0)`. [`has_inertia`](@ref) tells
+whether `inertia` applies.
 
 As Apple notes, pivots that are very close to zero make the computed inertia
 sensitive to the pivoting and zero tolerances.
@@ -2983,6 +3011,7 @@ function inertia(f::AAFactorization{T}) where {T<:vTypes}
         "inertia requires a successful factorization; call factor! first, or " *
         "refactor! after a failed one"))
     t = fac.symbolicFactorization.type
+    t == SparseFactorizationCholesky && return (positive = size(f.matrixObj, 1), zero = 0, negative = 0)
     # libSparse rejects every other kind through its reportError callback; check
     # the *resolved* type up front (default LDLT resolves to LDLTTPP).
     t == SparseFactorizationLDLTTPP || throw(ArgumentError(
