@@ -230,6 +230,8 @@ nothing # hide
 | `ldiv!(x, f, b)` | Solve `Ax = b`, store result in `x` |
 | `factor!(f)` | Explicitly compute the factorization |
 | `factor!(f, type)` | Compute factorization with specific type |
+| `is_factored(f)` | Whether `f` has been factorized |
+| `has_inertia(kind)` | Whether [`inertia`](@ref AppleAccelerate.inertia) applies to a factorization of that kind |
 | `factorize(A::AASparseMatrix)` | Create an `AAFactorization` from a sparse matrix |
 
 ### Factorization options
@@ -511,6 +513,8 @@ AppleAccelerate.solve
 AppleAccelerate.solve!
 AppleAccelerate.refactor!
 AppleAccelerate.LinearAlgebra.issuccess(::AppleAccelerate.AAFactorization)
+AppleAccelerate.is_factored
+AppleAccelerate.has_inertia
 AppleAccelerate.SparseArrays.nonzeros(::AppleAccelerate.AASparseMatrix)
 AppleAccelerate.AAPreconditioner
 AppleAccelerate.solve_workspace_size

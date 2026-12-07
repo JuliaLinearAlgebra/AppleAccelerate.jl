@@ -2354,4 +2354,30 @@ end
         @test issymmetric(F.matrixObj)
         @test Matrix(K) * AA.solve(F, b) ≈ b
     end
+
+    @testset "is_factored and has_inertia" begin
+        AA = AppleAccelerate
+        n = 10
+        A = sprandn(n, n, 0.3) + 10I
+        H = A + A' + 40I
+        K = spdiagm(-1 => ones(n - 1), 0 => [(-1)^i * 4.0 for i in 1:n], 1 => ones(n - 1))
+        f = AAFactorization(A)
+        @test !AA.is_factored(f)
+        factor!(f)
+        @test AA.is_factored(f)
+        for (k, b) in ((:cholesky, true), (:ldlt, true), (AA.SparseFactorizationLDLTTPP, true),
+                       (AA.SparseFactorizationLDLTSBK, false), (AA.SparseFactorizationLDLTUnpivoted, false),
+                       (:lu, false), (:qr, false), (:auto, false))
+            @test AA.has_inertia(k) == b
+        end
+        @test_throws ArgumentError AA.has_inertia(:nope)
+        # a Cholesky factorization has the inertia of a positive definite matrix
+        @test AA.inertia(AA.factor(Symmetric(H, :L), :cholesky)) == (positive = n, zero = 0, negative = 0)
+        @test AA.inertia(AA.factor(Symmetric(K, :L), :ldlt)) == (positive = n ÷ 2, zero = 0, negative = n ÷ 2)
+        # ... a failed one is factored, but inertia throws
+        c = AA.factor(Symmetric(K, :L), :cholesky; check = false)
+        @test AA.is_factored(c)
+        @test_throws ArgumentError AA.inertia(c)
+    end
+
 end
