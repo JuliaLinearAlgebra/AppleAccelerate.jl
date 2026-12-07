@@ -330,10 +330,6 @@ end
                     @test aaM[i,j] == sparseM[i,j]
                 end
             end
-            denseM = Array(sparseM)
-            for i in 1:(N*M)
-                @test denseM[i] == aaM[i]
-            end
         end
         @testset "transpose" begin
             N = 3
@@ -2406,6 +2402,35 @@ end
         # ... and needs an element type libSparse supports
         @test_throws "element type" AASparseMatrix(round.(Int, K); copy_values = false)
         @test_throws "element type" AASparseMatrix(Symmetric(round.(Int, tril(K)), :L); copy_values = false)
+    end
+
+    @testset "display and conversion" begin
+        AA = AppleAccelerate
+        rng = MersenneTwister(4)
+        A = sprand(rng, 12, 12, 0.3) + I
+        S = A + A'
+        C = sprand(rng, ComplexF64, 12, 12, 0.3)
+        H = C + C' + 12I
+        x, y = rand(rng, 12), rand(rng, 12)
+        for (M, K) in ((AASparseMatrix(A), A), (transpose(AASparseMatrix(A)), sparse(transpose(A))),
+                       (AASparseMatrix(Symmetric(S, :L)), S), (AASparseMatrix(Symmetric(S, :U)), S),
+                       (AASparseMatrix(Hermitian(H, :L)), H), (AASparseMatrix(C)', sparse(C')))
+            @test SparseMatrixCSC(M) == K && Matrix(M) == Array(M) == Matrix(K)
+            @test size(M) == size(K) && size(M, 1) == 12 && size(M, 3) == 1 && eltype(M) == eltype(K)
+            @test all(M[i, j] == K[i, j] for i in 1:12, j in 1:12)
+            @test_throws BoundsError M[13, 1]
+            @test checkbounds(Bool, M, 12, 12) && !checkbounds(Bool, M, 0, 1) && !checkbounds(Bool, M, 1, 13)
+            @test_throws BoundsError checkbounds(M, 13, 1)
+            # display as for the SparseMatrixCSC
+            body(io_f) = (b = IOBuffer(); io_f(b); String(take!(b)))
+            shown = sprint(show, MIME"text/plain"(), M)
+            @test startswith(shown, "12×12 ") && occursin("AASparseMatrix{$(eltype(M))}:\n", shown)
+            @test endswith(shown, body(io -> Base.print_array(io, K)))
+            @test sprint(show, M) == "AASparseMatrix(" * sprint(show, K) * ")"
+        end
+        # a rectangular one shows its rows, then its columns
+        R = sprand(MersenneTwister(2), 12, 7, 0.3)
+        @test startswith(sprint(show, MIME"text/plain"(), AASparseMatrix(R)), "12×7 ")
     end
 
 end
