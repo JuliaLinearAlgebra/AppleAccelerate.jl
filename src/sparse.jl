@@ -950,7 +950,7 @@ Multiplication (`*`) and multiply-add (`muladd!`) work with both `Vector` and `M
 objects. `transpose` creates a new matrix structure
 with the opposite transpose flag, that references the same CSC data.
 """
-struct AASparseMatrix{T<:vTypes} <: AbstractMatrix{T}
+struct AASparseMatrix{T<:vTypes}
     matrix::SparseMatrix{T}
     _colptr::Vector{Clong}
     _rowval::Vector{Cint}
@@ -1146,6 +1146,12 @@ function Base.size(M::AASparseMatrix)
     return (M.matrix.structure.attributes & ATT_TRANSPOSE) != 0 ?
         (ncol, nrow) : (nrow, ncol)
 end
+Base.size(M::AASparseMatrix, d::Integer) = d <= 2 ? size(M)[d] : 1
+Base.eltype(::Type{AASparseMatrix{T}}) where T = T
+Base.checkbounds(::Type{Bool}, M::AASparseMatrix, i::Integer, j::Integer) =
+    1 <= i <= size(M, 1) && 1 <= j <= size(M, 2)
+Base.checkbounds(M::AASparseMatrix, i::Integer, j::Integer) =
+    (checkbounds(Bool, M, i, j) || throw(BoundsError(M, (i, j))); nothing)
 
 LinearAlgebra.issymmetric(M::AASparseMatrix{T}) where T = (M.matrix.structure.attributes &
                                                 attr_mask(T)) == ATT_SYMMETRIC
@@ -1179,7 +1185,7 @@ function _csc_lookup(M::AASparseMatrix{T}, raw_i::Int, raw_j::Int) where T<:vTyp
 end
 
 function Base.getindex(M::AASparseMatrix{T}, i::Int, j::Int) where T<:vTypes
-    ((size(M)[1] >= i >= 1) && (size(M)[2] >= j >= 1)) || throw(BoundsError(M, (i, j)))
+    checkbounds(M, i, j)
     # (i,j) is the *logical* index; map back to the raw CSC layout.
     attrs = M.matrix.structure.attributes
     transposed = (attrs & ATT_TRANSPOSE) != 0
@@ -2126,6 +2132,34 @@ function SparseArrays.SparseMatrixCSC(A::AASparseMatrix{T}) where {T<:vTypes}
     end
     return out
 end
+
+# ============================================================
+# Display and conversion
+# ============================================================
+# AASparseMatrix is the storage libSparse factorizes, not an AbstractMatrix: anything
+# else goes through SparseMatrixCSC(M).
+
+function Base.show(io::IO, M::AASparseMatrix)
+    print(io, "AASparseMatrix(")
+    show(io, SparseMatrixCSC(M))
+    print(io, ")")
+end
+function Base.show(io::IO, ::MIME"text/plain", M::AASparseMatrix)
+    m, n = size(M)
+    print(io, m, "×", n, " ")
+    show(io, typeof(M))
+    println(io, ":")
+    Base.print_array(io, SparseMatrixCSC(M))
+end
+
+"""
+    Matrix(A::AASparseMatrix)
+    Array(A::AASparseMatrix)
+
+Copy an `AASparseMatrix` into a dense `Matrix`, as the logical matrix it represents.
+"""
+Base.Matrix(M::AASparseMatrix) = Matrix(SparseMatrixCSC(M))
+Base.Array(M::AASparseMatrix) = Matrix(M)
 
 # ============================================================
 # Factorization entry points on AASparseMatrix

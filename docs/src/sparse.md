@@ -68,9 +68,9 @@ julia> rows = [1, 2, 3, 1]; cols = [1, 2, 3, 3]; vals = [10.0, 20.0, 30.0, 5.0];
 
 julia> B = AppleAccelerate.AASparseMatrix(rows, cols, vals, 3, 3)
 3×3 AppleAccelerate.AASparseMatrix{Float64}:
- 10.0   0.0   5.0
-  0.0  20.0   0.0
-  0.0   0.0  30.0
+ 10.0    ⋅    5.0
+   ⋅   20.0    ⋅
+   ⋅     ⋅   30.0
 
 julia> SparseMatrixCSC(B) == sparse(rows, cols, vals, 3, 3)
 true
@@ -150,6 +150,14 @@ nothing # hide
 | `istriu(A)` | Check if upper triangular |
 | `istril(A)` | Check if lower triangular |
 | `A[i, j]` | Element access |
+| `nonzeros(A)` | The stored values (no copy) |
+| `SparseMatrixCSC(A)` | The matrix as a `SparseMatrixCSC` (copies) |
+| `Matrix(A)`, `Array(A)` | The matrix as a dense `Matrix` (copies) |
+
+An `AASparseMatrix` is the storage that libSparse factorizes, not an `AbstractMatrix`.
+Besides the functions above, it supports products (`*`, `mul!`, `muladd!`),
+`transpose` and `adjoint`. For anything else (comparisons,
+slices, arithmetic, reductions), convert it with `SparseMatrixCSC(A)` or `Matrix(A)`.
 
 ## Complex-valued matrices
 
@@ -514,6 +522,7 @@ AppleAccelerate.LinearAlgebra.issuccess(::AppleAccelerate.AAFactorization)
 AppleAccelerate.is_factored
 AppleAccelerate.has_inertia
 AppleAccelerate.SparseArrays.nonzeros(::AppleAccelerate.AASparseMatrix)
+AppleAccelerate.Base.Matrix(::AppleAccelerate.AASparseMatrix)
 AppleAccelerate.AAPreconditioner
 AppleAccelerate.solve_workspace_size
 AppleAccelerate.subfactor
