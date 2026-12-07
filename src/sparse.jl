@@ -1308,6 +1308,8 @@ mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
     # passed to libSparse's in-place refactorization, kept so that it allocates nothing
     const _factorization_ref::Base.RefValue{SparseOpaqueFactorization{T}}
     const _numeric_options_ref::Base.RefValue{SparseNumericFactorOptions}
+    # the 0-based order of `perm` that `_symbolic_options` points to, kept alive with it
+    _user_order::Vector{Cint}
 end
 
 # returns an AAFactorization containing A and a dummy "yet-to-be-factored" factorization.
@@ -1315,7 +1317,7 @@ function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
     obj = AAFactorization(A, SparseOpaqueFactorization(T),
                           SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T), UInt8[],
                           ReentrantLock(), Ref(SparseOpaqueFactorization(T)),
-                          Ref(SparseNumericFactorOptions(T)))
+                          Ref(SparseNumericFactorOptions(T)), Cint[])
     return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
         _release(aa_fact._factorization)
@@ -1477,6 +1479,24 @@ function _check_view(kind::SparseFactorization_t, A::AASparseMatrix{T}) where T
     return
 end
 
+# The symbolic options that order the matrix by `perm`: libSparse's SparseOrderUser reads
+# the 0-based position of each row and column, the inverse of the pivot order.
+function _symbolic_options_with_perm!(f::AAFactorization, s::SparseSymbolicFactorOptions,
+                                      kind::SparseFactorization_t, order, perm)
+    order === nothing || throw(ArgumentError(
+        "pass either order or perm: perm replaces the fill-reducing ordering"))
+    kind in _SYMMETRIC_KINDS || throw(ArgumentError(
+        "perm applies to the Cholesky and LDLᵀ factorizations, not $kind"))
+    perm isa AbstractVector{<:Integer} || throw(ArgumentError(
+        "perm must be a vector of integers, got $(typeof(perm))"))
+    n = size(f.matrixObj, 1)
+    length(perm) == n && isperm(perm) || throw(ArgumentError(
+        "perm must be a permutation of 1:$n"))
+    f._user_order = Cint.(invperm(perm) .- 1)
+    return SparseSymbolicFactorOptions(s.control, SparseOrderUser, pointer(f._user_order),
+        s.ignoreRowsAndColumns, s.malloc, s.free, s.reportError)
+end
+
 # SparseOrderCOLAMD orders the columns of AᵀA: libSparse crashes with it for every kind
 # but QR and CholeskyAtA
 function _check_order(kind::SparseFactorization_t, order::SparseOrder_t)
@@ -1575,6 +1595,9 @@ const _OPTIONS_DOC = """
   - `order::SparseOrder_t`: fill-reducing ordering (`SparseOrderDefault`,
     `SparseOrderAMD`, `SparseOrderMetis`, and for QR and CholeskyAtA only,
     `SparseOrderCOLAMD`).
+  - `perm`: the pivot order of a Cholesky or LDLᵀ factorization, in place of
+    `order`, as for CHOLMOD's `cholesky(A; perm)`: a permutation of `1:n`; row and
+    column `perm[i]` of `A` are pivoted `i`-th. [`factor`](@ref) and `factor!` only.
   - `scaling::SparseScaling_t`: matrix scaling (`SparseScalingDefault`,
     `SparseScalingUser` without a scaling vector, i.e. no scaling,
     `SparseScalingEquilibriationInf`, and on macOS 26+
@@ -1651,10 +1674,10 @@ $(_OPTIONS_DOC)
 """
 function factor!(aa_fact::AAFactorization{T},
             kind::SparseFactorization_t = SparseFactorizationTBD;
-            order = nothing, scaling = nothing, pivot_tolerance = nothing,
+            order = nothing, perm = nothing, scaling = nothing, pivot_tolerance = nothing,
             zero_tolerance = nothing, check::Bool = true) where T<:vTypes
     if aa_fact._factorization.status != SparseYetToBeFactored
-        all(isnothing, (order, scaling, pivot_tolerance, zero_tolerance)) || throw(ArgumentError(
+        all(isnothing, (order, perm, scaling, pivot_tolerance, zero_tolerance)) || throw(ArgumentError(
             "factor! does not recompute an existing factorization, so its options would " *
             "not apply; pass the numeric options to refactor! instead"))
         # a factorization kept after a failure (check = false) is not recomputed either;
@@ -1683,6 +1706,9 @@ function factor!(aa_fact::AAFactorization{T},
         _check_scaling(kind, aa_fact.matrixObj, nfopts.scalingMethod)
         _check_view(kind, aa_fact.matrixObj)
         _check_order(kind, sfopts.orderMethod)
+        if perm !== nothing
+            sfopts = _symbolic_options_with_perm!(aa_fact, sfopts, kind, order, perm)
+        end
         # matrixObj.matrix holds raw pointers into the CSC buffers; keep the
         # owning wrapper alive across the factorization call.
         fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact.matrixObj.matrix, sfopts, nfopts)
@@ -1968,8 +1994,9 @@ The factorization object `f` is mutated in place and returned. After
 """
 function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
                    scaling = nothing, pivot_tolerance = nothing,
-                   zero_tolerance = nothing, order = nothing, check::Bool = true) where T<:vTypes
-    order === nothing || throw(ArgumentError(
+                   zero_tolerance = nothing, order = nothing, perm = nothing,
+                   check::Bool = true) where T<:vTypes
+    order === nothing && perm === nothing || throw(ArgumentError(
         "refactor! cannot change the ordering, which belongs to the symbolic " *
         "factorization; build a new factorization with factor instead"))
     scaling == SparseScalingHungarianScalingAndOrdering && throw(ArgumentError(
@@ -3002,8 +3029,8 @@ are `LinearAlgebra`'s functions, and AppleAccelerate only adds methods to them f
 its own `AASparseMatrix`, never for `SparseMatrixCSC` (that would override
 SuiteSparse session-wide).
 
-The keyword `options` (`order`, `scaling`, `pivot_tolerance`, `zero_tolerance`, and
-`check`) are those of [`factor!`](@ref).
+The keyword `options` (`order`, `perm`, `scaling`, `pivot_tolerance`, `zero_tolerance`,
+and `check`) are those of [`factor!`](@ref).
 """
 function factor(A::AASparseMatrix, kind::Union{Symbol,SparseFactorization_t} = :auto; options...)
     f = AAFactorization(A)

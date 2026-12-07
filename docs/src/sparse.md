@@ -250,6 +250,7 @@ nothing # hide
 | Keyword | Values |
 |---------|--------|
 | `order` | `SparseOrderDefault`, `SparseOrderAMD`, `SparseOrderMetis`, `SparseOrderCOLAMD` |
+| `perm` | the pivot order of a Cholesky or LDLᵀ factorization, a permutation of `1:n`, in place of `order` (`factor` and `factor!` only) |
 | `scaling` | `SparseScalingDefault`, `SparseScalingUser` (no scaling, without a scaling vector), `SparseScalingEquilibriationInf`; on macOS 26+, `SparseScalingHungarianScalingOnly` and, for LU, `SparseScalingHungarianScalingAndOrdering` |
 | `pivot_tolerance` | relative pivot threshold, in `[0, 0.5]` (default `0.1` for `Float32`, `0.01` for `Float64`) |
 | `zero_tolerance` | pivots smaller in absolute value are zero (default `eps(real(T)) * 1e-4`) |
