@@ -2464,4 +2464,45 @@ end
         @test occursin("SparseFactorization_t", sprint(show, MIME"text/plain"(), AA.SparseFactorizationLU))
     end
 
+    @testset "a user pivot order (perm)" begin
+        AA = AppleAccelerate
+        # an arrow matrix: pivoting the hub (variable 1) first fills the whole factor,
+        # last fills nothing
+        n = 200
+        S = spdiagm(0 => fill(4.0n, n)); S[2:n, 1] .= 1.0; S[1, 2:n] .= 1.0
+        b = collect(1.0:n)
+        factor_size(f) = Int(f._factorization.symbolicFactorization.factorSize_Double)
+        hub_last = [2:n; 1]
+        hub_first = [1; n:-1:2]   # not an involution, so its inverse is a different order
+        for kind in (:cholesky, :ldlt)
+            last = AA.factor(Symmetric(S, :L), kind; perm = hub_last)
+            first = AA.factor(Symmetric(S, :L), kind; perm = hub_first)
+            @test factor_size(last) < factor_size(first) / 10
+            @test S * (last \ b) ≈ b
+            @test S * (first \ b) ≈ b
+        end
+        # the inertia of an indefinite matrix
+        Sneg = copy(S); Sneg[n, n] = -4.0n
+        f = AA.factor(Symmetric(Sneg, :L), :ldlt; perm = hub_last)
+        @test Tuple(AA.inertia(f)) == (n - 1, 0, 1)
+        @test Sneg * (f \ b) ≈ b
+        # factor! on an AAFactorization, and refactor! keeps the order
+        f = AA.AAFactorization(sparse(Symmetric(S, :L)))
+        AA.factor!(f, AA.SparseFactorizationLDLT; perm = hub_last)
+        sz = factor_size(f)
+        AA.refactor!(f, sparse(Symmetric(2 .* S, :L)))
+        @test factor_size(f) == sz
+        @test 2 .* (S * (f \ b)) ≈ b
+        # misuse
+        L = Symmetric(S, :L)
+        @test_throws ArgumentError AA.factor(L, :cholesky; perm = [1:n-1; 1])        # not a permutation
+        @test_throws ArgumentError AA.factor(L, :cholesky; perm = collect(1:n-1))    # wrong length
+        @test_throws ArgumentError AA.factor(L, :cholesky; perm = Float64.(1:n))     # not integers
+        @test_throws ArgumentError AA.factor(L, :cholesky; perm = hub_last, order = AA.SparseOrderAMD)
+        @test_throws ArgumentError AA.factor(S, :lu; perm = hub_last)
+        @test_throws ArgumentError AA.factor(S, :qr; perm = hub_last)
+        f = AA.factor(L, :ldlt)
+        @test_throws ArgumentError AA.factor!(f; perm = hub_last)
+        @test_throws ArgumentError AA.refactor!(f; perm = hub_last)
+    end
 end
