@@ -505,6 +505,8 @@ factor's diagonal short of applying the sub-factor to every unit vector), so
 
 ```@docs
 AppleAccelerate.AASparseMatrix
+AppleAccelerate.AASparseMatrix(::AppleAccelerate._SymmetricCSC)
+AppleAccelerate.AASparseMatrix(::AbstractVector{<:Integer}, ::AbstractVector{<:Integer}, ::AbstractVector{T}, ::Integer, ::Integer) where T<:AppleAccelerate.vTypes
 AppleAccelerate.AAFactorization
 AppleAccelerate.muladd!
 AppleAccelerate.factor
