@@ -2380,4 +2380,27 @@ end
         @test_throws ArgumentError AA.inertia(c)
     end
 
+    @testset "values shared with copy_values = false" begin
+        AA = AppleAccelerate
+        n = 8
+        K = spdiagm(-1 => ones(n - 1), 0 => [(-1)^i * 4.0 for i in 1:n], 1 => ones(n - 1))
+        b = rand(n)
+        # copy_values = false shares the values
+        L = tril(K)
+        B = AASparseMatrix(Symmetric(L, :L); copy_values = false)
+        @test nonzeros(B) === nonzeros(L)
+        f = AA.factor(B, :ldlt)
+        nonzeros(L) .*= 2
+        refactor!(f)
+        @test 2K * (f \ b) ≈ b
+        S = copy(K)
+        @test nonzeros(AASparseMatrix(S; copy_values = false)) === nonzeros(S)
+        H = sparse(ComplexF64.(K) + spdiagm(1 => fill(1im, n - 1), -1 => fill(-1im, n - 1)))
+        HL = tril(H)
+        @test nonzeros(AASparseMatrix(Hermitian(HL, :L); copy_values = false)) === nonzeros(HL)
+        # ... and needs an element type libSparse supports
+        @test_throws "element type" AASparseMatrix(round.(Int, K); copy_values = false)
+        @test_throws "element type" AASparseMatrix(Symmetric(round.(Int, tril(K)), :L); copy_values = false)
+    end
+
 end
