@@ -4,6 +4,18 @@ using LinearAlgebra
 
 import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refactor!, solve, solve!
 
+# One iteration of a solver that refactorizes a matrix whose values it updates in place
+# (as an interior-point method does): what it allocates. (A function, so that only the
+# calls are measured.)
+function iteration_allocations(f, b, workspace, options, with_inertia)
+    return @allocated begin
+        AppleAccelerate.refactor!(f; options...)
+        issuccess(f) && AppleAccelerate.solve!(f, b, workspace)
+        with_inertia && issuccess(f) && AppleAccelerate.inertia(f)
+        AppleAccelerate.is_factored(f)
+    end
+end
+
 # Solve with `f` from `ntasks` concurrent tasks, alternating the default and the
 # workspace solves; whether every solution is right. (A function, so that the tasks are
 # not compiled as part of the test set.)
@@ -2431,6 +2443,29 @@ end
         # a rectangular one shows its rows, then its columns
         R = sprand(MersenneTwister(2), 12, 7, 0.3)
         @test startswith(sprint(show, MIME"text/plain"(), AASparseMatrix(R)), "12×7 ")
+    end
+
+    @testset "an iteration allocates nothing $T" for T in (Float32, Float64,
+            (something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"15.5" ? (ComplexF32, ComplexF64) : ())...)
+        AA = AppleAccelerate
+        n = 40
+        # Hermitian for a complex T, so that refactor! takes libSparse's Hermitian kernels
+        off = T <: Complex ? -im : -1
+        K = SparseMatrixCSC{T, Int}(spdiagm(-1 => fill(off, n - 1), 0 => fill(4.0, n),
+                                            1 => fill(conj(off), n - 1)))
+        L = tril(K)
+        for (M, kind) in ((AASparseMatrix(Hermitian(L, :L); copy_values = false), :ldlt),
+                          (AASparseMatrix(Hermitian(L, :L); copy_values = false), :cholesky),
+                          (AASparseMatrix(K; copy_values = false), :lu),
+                          (AASparseMatrix(K; copy_values = false), :qr))
+            f = AA.factor(M, kind; check = false)
+            b = ones(T, n)
+            ws = Vector{UInt8}(undef, AA.solve_workspace_size(f))
+            for options in ((; check = false), (; pivot_tolerance = 0.01, zero_tolerance = 1e-20, check = false))
+                iteration_allocations(f, b, ws, options, AA.has_inertia(kind))   # the options are applied once
+                @test iteration_allocations(f, b, ws, options, AA.has_inertia(kind)) == 0
+            end
+        end
     end
 
 end

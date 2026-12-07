@@ -1305,13 +1305,17 @@ mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
     # serializes the solves of a QR factorization, which give wrong results when they run
     # concurrently (see `_solving`)
     const _solve_lock::ReentrantLock
+    # passed to libSparse's in-place refactorization, kept so that it allocates nothing
+    const _factorization_ref::Base.RefValue{SparseOpaqueFactorization{T}}
+    const _numeric_options_ref::Base.RefValue{SparseNumericFactorOptions}
 end
 
 # returns an AAFactorization containing A and a dummy "yet-to-be-factored" factorization.
 function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
     obj = AAFactorization(A, SparseOpaqueFactorization(T),
                           SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T), UInt8[],
-                          ReentrantLock())
+                          ReentrantLock(), Ref(SparseOpaqueFactorization(T)),
+                          Ref(SparseNumericFactorOptions(T)))
     return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
         _release(aa_fact._factorization)
@@ -1434,6 +1438,23 @@ for (T, suff, kind) in _REFACTOR_KINDS
                                pointer(workspace))
         end
         return fact[]
+    end
+end
+
+# `_sparse_refactor!` for the refactor family `family`, known only at run time, with a
+# constant `Val` in each branch
+function _refactor_in_place!(fact::Base.RefValue{SparseOpaqueFactorization{T}},
+                             matrix::SparseMatrix{T},
+                             nfopts::Base.RefValue{SparseNumericFactorOptions},
+                             family::Symbol, workspace::Vector{UInt8}) where T<:vTypes
+    if family === :LU
+        return _sparse_refactor!(fact, matrix, nfopts, Val(:LU), workspace)
+    elseif family === :QR
+        return _sparse_refactor!(fact, matrix, nfopts, Val(:QR), workspace)
+    elseif T <: Complex && family === :Hermitian
+        return _sparse_refactor!(fact, matrix, nfopts, Val(:Hermitian), workspace)
+    else
+        return _sparse_refactor!(fact, matrix, nfopts, Val(:Symmetric), workspace)
     end
 end
 
@@ -1994,10 +2015,12 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     if issuccess(aa_fact) &&
             (new_options.scalingMethod, new_options.pivotTolerance, new_options.zeroTolerance) ==
             (stored.scalingMethod, stored.pivotTolerance, stored.zeroTolerance)
-        nfopts = Ref(new_options)
-        factref = Ref(aa_fact._factorization)
+        nfopts = aa_fact._numeric_options_ref
+        nfopts[] = new_options
+        factref = aa_fact._factorization_ref
+        factref[] = aa_fact._factorization
         GC.@preserve A begin
-            _sparse_refactor!(factref, A.matrix, nfopts, Val(family), aa_fact._workspace)
+            _refactor_in_place!(factref, A.matrix, nfopts, family, aa_fact._workspace)
         end
         new_fact = factref[]
         message = _take_reported_error()
