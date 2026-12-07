@@ -3140,3 +3140,33 @@ function inertia(f::AAFactorization{T}) where {T<:vTypes}
     rc == 0 || error("SparseGetInertia failed with status $rc")
     return result
 end
+
+# ============================================================
+# deepcopy
+# ============================================================
+# These types hold raw pointers: into the arrays of the matrix, and to the factors and
+# preconditioners that libSparse allocates, released by finalizers. The default deepcopy
+# would copy the pointers as they are, so that the copy reads the original's memory,
+# which is freed with the original.
+
+# a matrix is copied onto its own arrays
+function Base.deepcopy_internal(A::AASparseMatrix{T}, dict::IdDict) where T<:vTypes
+    haskey(dict, A) && return dict[A]::AASparseMatrix{T}
+    st = A.matrix.structure
+    B = AASparseMatrix(Int(st.rowCount), Int(st.columnCount),
+                       Base.deepcopy_internal(A._colptr, dict),
+                       Base.deepcopy_internal(A._rowval, dict),
+                       Base.deepcopy_internal(A._nzval, dict), st.attributes)
+    dict[A] = B
+    return B
+end
+
+# what libSparse computed cannot be copied
+_no_copy_error(what, instead) = ArgumentError("a $what holds memory that libSparse allocated " *
+    "and cannot copy; $instead")
+Base.deepcopy_internal(::AAFactorization, ::IdDict) = throw(_no_copy_error("factorization",
+    "build a new one with factor(A), or refactor! an existing one with new values"))
+Base.deepcopy_internal(::AASubfactor, ::IdDict) = throw(_no_copy_error("subfactor",
+    "take one of a new factorization with subfactor"))
+Base.deepcopy_internal(::AAPreconditioner, ::IdDict) = throw(_no_copy_error("preconditioner",
+    "build a new one with AAPreconditioner"))

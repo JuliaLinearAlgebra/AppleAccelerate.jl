@@ -2505,4 +2505,24 @@ end
         @test_throws ArgumentError AA.factor!(f; perm = hub_last)
         @test_throws ArgumentError AA.refactor!(f; perm = hub_last)
     end
+    @testset "deepcopy" begin
+        AA = AppleAccelerate
+        A = sprand(MersenneTwister(1), 300, 300, 0.02) + 10I
+        b = rand(300)
+        # A copy of a matrix has its own arrays. (Before, it pointed to those of the
+        # original, and read freed memory once the original was collected.)
+        M = AASparseMatrix(A)
+        C = deepcopy(M)
+        @test C.matrix.data == pointer(C._nzval) && C._nzval !== M._nzval
+        @test C * b == M * b
+        S = AASparseMatrix(Symmetric(tril(A + A'), :L))
+        @test deepcopy(S) * b ≈ (A + A') * b
+        # what libSparse computed is not copied
+        f = AA.factor(S, :ldlt)
+        for x in (f, AA.subfactor(f, AA.SparseSubfactorL), AA.AAPreconditioner(S))
+            @test_throws ArgumentError deepcopy(x)
+        end
+        @test_throws "factor(A)" deepcopy(f)
+        @test_throws ArgumentError deepcopy((M, f))   # also inside another object
+    end
 end
