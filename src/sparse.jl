@@ -1320,6 +1320,8 @@ mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
     const _numeric_options_ref::Base.RefValue{SparseNumericFactorOptions}
     # the 0-based order of `perm` that `_symbolic_options` points to, kept alive with it
     _user_order::Vector{Cint}
+    # whether `_factorization`, if it failed, still holds its numeric factors (see `_release`)
+    _held::Bool
 end
 
 # returns an AAFactorization containing A and a dummy "yet-to-be-factored" factorization.
@@ -1327,10 +1329,10 @@ function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
     obj = AAFactorization(A, SparseOpaqueFactorization(T),
                           SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T), UInt8[],
                           ReentrantLock(), Ref(SparseOpaqueFactorization(T)),
-                          Ref(SparseNumericFactorOptions(T)), Cint[])
+                          Ref(SparseNumericFactorOptions(T)), Cint[], false)
     return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
-        _release(aa_fact._factorization)
+        _release(aa_fact._factorization, aa_fact._held)
     end
 end
 
@@ -1515,11 +1517,19 @@ function _check_scaling(kind::SparseFactorization_t, A::AASparseMatrix, scaling)
     return
 end
 
-# Release a numeric factorization. libSparse's SparseCleanup releases only an Ok one: a
-# failed factorization may hold numeric factors that libSparse cannot release (releasing
-# it as if Ok aborts in some cases), so it is left as libSparse returned it.
-function _release(fact::SparseOpaqueFactorization)
-    fact.status == SparseStatusOk && SparseCleanup(fact)
+# Release a numeric factorization. libSparse's SparseCleanup releases only one whose status
+# is Ok, but a failed factorization may still hold its numeric factors: one from a new
+# factorization of a matrix, or from an in-place refactorization, does (`held`), and is
+# released as if Ok; one from a numeric factorization on an existing symbolic factorization
+# does not, since libSparse has already freed them, and releasing it would free them twice.
+function _release(fact::SparseOpaqueFactorization{T}, held::Bool = false) where T<:vTypes
+    if fact.status == SparseStatusOk
+        SparseCleanup(fact)
+    elseif held && _has_numeric(fact)
+        SparseCleanup(SparseOpaqueFactorization{T}(SparseStatusOk, fact.attributes,
+            fact.symbolicFactorization, fact.userFactorStorage, fact.numericFactorization,
+            fact.solveWorkspaceRequiredStatic, fact.solveWorkspaceRequiredPerRHS))
+    end
     return
 end
 
@@ -1711,11 +1721,11 @@ function factor!(aa_fact::AAFactorization{T},
             # factorization, if any, stays valid for refactor!
             aa_fact._symbolic_options, aa_fact._numeric_options = sfopts, nfopts
             aa_fact._factorization = fact
+            aa_fact._held = true
         else
             # Leave the yet-to-be-factored placeholder in place, so that a later
-            # factor! retries instead of reusing a broken factorization. (_release
-            # frees only a successful factorization; see `_release`.)
-            _release(fact)
+            # factor! retries instead of reusing a broken factorization.
+            _release(fact, true)
             _libsparse_throw(fact.status, "factor", kind, message)
         end
     end
@@ -2041,6 +2051,8 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
             _sparse_refactor!(factref, A.matrix, nfopts, Val(family), aa_fact._workspace)
         end
         new_fact = factref[]
+        # updated in place: holds its numeric factors even if it failed
+        held = true
         message = _take_reported_error()
     else
         # libSparse applies this scaling only in a combined symbolic and numeric
@@ -2058,14 +2070,17 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         message = _take_reported_error()
         if !(new_fact.status == SparseStatusOk || _numerical_failure(new_fact))
             # an argument error: keep the current factorization
-            _release(new_fact)
+            _release(new_fact, false)
             _throw_failure(new_fact, "refactor", message)
         end
-        _release(old_fact)
+        _release(old_fact, aa_fact._held)
+        # a failure here has freed its numeric factors
+        held = new_fact.status == SparseStatusOk
     end
     aa_fact._numeric_options = new_options
     # store the result even if it failed: libSparse has overwritten the numeric factors
     aa_fact._factorization = new_fact
+    aa_fact._held = held
     # Keep the new matrix alive: its CSC buffers now back the numeric factors'
     # input, and dropping the old wrapper avoids confusion about which values
     # the factorization reflects.
@@ -2913,6 +2928,7 @@ function update_partial_lu!(f::AAFactorization{T},
     message = _take_reported_error()
     # the numeric factors were updated in place, so f holds the result even if it failed
     f._factorization = newfac
+    f._held = true
     f.matrixObj = A_new
     # an argument error throws even with check = false
     (check || !_numerical_failure(newfac)) && _throw_failure(newfac, "update_partial_lu", message)

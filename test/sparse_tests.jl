@@ -1957,6 +1957,44 @@ end
         @test Matrix(H) * AA.solve(f, b) ≈ b rtol = (real(T) == Float32 ? 1e-4 : 1e-10)
     end
 
+    @testset "failed factorizations are released" begin
+        AA = AppleAccelerate
+        # bytes in use in all malloc zones, where libSparse keeps its factors
+        function malloc_in_use()
+            GC.gc(); GC.gc()
+            stats = zeros(UInt64, 4)    # malloc_statistics_t; size_in_use is at byte 8
+            ccall(:malloc_zone_statistics, Cvoid, (Ptr{Cvoid}, Ptr{UInt64}), C_NULL, stats)
+            return Int(stats[2])
+        end
+        n = 20000                       # Cholesky factors of about 2 MB
+        S = tril(spdiagm(-1 => fill(-1.0, n - 1), 0 => fill(2.0, n), 1 => fill(-1.0, n - 1)))
+        bad = -S
+        A = AA.AASparseMatrix(Symmetric(copy(S), :L))
+        f = AA.factor(A, :cholesky)
+        b = rand(n)
+        set!(M) = copyto!(AA.nonzeros(A), nonzeros(M))
+        function cycle(k)
+            # a failed in-place refactorization, then a new numeric factorization
+            set!(bad); AA.refactor!(f, A; check = false)
+            set!(S); AA.refactor!(f, A; check = false)
+            # failed new numeric factorizations, which libSparse frees itself
+            set!(bad)
+            AA.refactor!(f, A; check = false, pivot_tolerance = 0.1)
+            AA.refactor!(f, A; check = false, pivot_tolerance = 0.01)
+            set!(S); AA.refactor!(f, A; check = false)
+            # failed factorizations of a new matrix, thrown or kept
+            @test_throws PosDefException AA.factor(AA.AASparseMatrix(Symmetric(bad, :L)), :cholesky)
+            @test !issuccess(AA.factor(AA.AASparseMatrix(Symmetric(bad, :L)), :cholesky; check = false))
+        end
+        foreach(cycle, 1:3)
+        before = malloc_in_use()
+        foreach(cycle, 1:20)
+        # they leaked about 8 MB per cycle
+        @test malloc_in_use() - before < 20 * 2^20
+        @test issuccess(f)
+        @test Symmetric(S, :L) * (f \ b) ≈ b
+    end
+
     @testset "in-place refactor! $T" for T in (Float32, Float64)
         AA = AppleAccelerate
         n = 40
