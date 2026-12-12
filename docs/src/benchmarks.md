@@ -1,6 +1,6 @@
 # Benchmarks
 
-All benchmarks were run on an Apple M2 Max, macOS 26, single-threaded, with Julia 1.12.6 and AppleAccelerate.jl v0.8.0 master (all tables re-measured July 2026). Times are the minimum of 5 trials.
+All benchmarks except the sparse tables (see their note) were run on an Apple M2 Max, macOS 26, single-threaded, with Julia 1.12.6 and AppleAccelerate.jl v0.8.0 master (all tables re-measured July 2026). Times are the minimum of 5 trials.
 
 Single-threaded execution is used to compare **kernel quality** on a level footing. This is *not* representative of how OpenBLAS is normally deployed — OpenBLAS scales GEMM across CPU cores, whereas Accelerate offloads large GEMM to a shared SME co-processor that a single thread already saturates. See the GEMM note below for a multi-threaded comparison.
 
@@ -196,45 +196,51 @@ Single-threaded, Accelerate is roughly 6–13× faster for matrix multiply at mo
 
 Performance comparison of Apple Sparse Solvers vs SuiteSparse (CHOLMOD/UMFPACK). The sparse benchmark script runs SuiteSparse first (before loading AppleAccelerate), so SuiteSparse uses OpenBLAS internally, then loads AppleAccelerate and re-runs with Apple's sparse solvers. Source: [`bench_sparse.jl`](https://github.com/JuliaLinearAlgebra/AppleAccelerate.jl/blob/master/test/bench/bench_sparse.jl).
 
+!!! note "Threads"
+    Both sides run single-threaded: the script sets `VECLIB_MAXIMUM_THREADS=1`, since
+    as of macOS 26.6 `set_num_threads(1)` does not limit libSparse (see [Threads](@ref)).
+
 ### Sparse Matrix-Vector Multiply (density=0.01)
 
-SuiteSparse CSC SpMV is 2.4–4.5× faster due to its simpler data layout:
+Apple is 1.1–1.4× faster:
 
-| Type | N | Apple (μs) | SuiteSparse (μs) | Ratio |
-|------|---|-----------|-------------------|-------|
-| Float64 | 1,000 | 23 | 7 | 0.32× |
-| Float64 | 10,000 | 2,117 | 508 | 0.24× |
-| Float64 | 50,000 | 51,718 | 21,908 | 0.42× |
-| Float32 | 1,000 | 24 | 7 | 0.31× |
-| Float32 | 10,000 | 2,077 | 462 | 0.22× |
+| Type | N | Apple (μs) | SuiteSparse (μs) | Speedup |
+|------|---|-----------|-------------------|---------|
+| Float64 | 1,000 | 3.4 | 4.0 | 1.18× |
+| Float64 | 10,000 | 321 | 453 | 1.41× |
+| Float64 | 50,000 | 15,145 | 17,139 | 1.13× |
+| Float32 | 1,000 | 3.2 | 3.9 | 1.21× |
+| Float32 | 10,000 | 301 | 341 | 1.13× |
 
 ### QR Factorize + Solve
 
-SuiteSparse LU (`\`) is modestly faster for Float64 (near parity by N=2000). Apple QR wins for Float32 at N≥1000 (up to 2×):
+Apple QR against SuiteSparse LU (`\`): near parity for Float64 at N=500, ahead from N=2000; for Float32, ahead from N=1000, up to 2.8×:
 
 | Type | N | Apple (μs) | SuiteSparse (μs) | Speedup |
 |------|---|-----------|-------------------|---------|
-| Float64 | 500 | 2,619 | 2,307 | 0.88× |
-| Float64 | 2,000 | 118,872 | 129,784 | 1.09× |
-| Float64 | 5,000 | 2,076,402 | 1,820,733 | 0.88× |
-| Float32 | 1,000 | 9,578 | 15,277 | 1.59× |
-| Float32 | 2,000 | 56,474 | 123,482 | 2.19× |
-| Float32 | 5,000 | 1,014,408 | 1,980,747 | 1.95× |
+| Float64 | 500 | 1,543 | 1,436 | 0.93× |
+| Float64 | 2,000 | 74,007 | 105,474 | 1.43× |
+| Float64 | 5,000 | 1,442,731 | 1,673,270 | 1.16× |
+| Float32 | 1,000 | 7,747 | 14,355 | 1.85× |
+| Float32 | 2,000 | 39,098 | 109,316 | 2.80× |
+| Float32 | 5,000 | 728,114 | 1,807,699 | 2.48× |
 
 ### Cholesky Factorize + Solve
 
-Apple Cholesky is around parity at N=500 and pulls ahead as N grows, reaching ~4× at N=5000:
+Apple Cholesky is ahead from N=500, and further ahead as N grows: 2.6–2.9× at N=5000:
 
 | Type | N | Apple (μs) | SuiteSparse (μs) | Speedup |
 |------|---|-----------|-------------------|---------|
-| Float64 | 500 | 1,542 | 1,486 | 0.96× |
-| Float64 | 2,000 | 41,494 | 77,341 | 1.86× |
-| Float64 | 5,000 | 260,519 | 1,069,279 | 4.1× |
-| Float32 | 2,000 | 32,239 | 50,665 | 1.57× |
-| Float32 | 5,000 | 190,393 | 608,049 | 3.19× |
+| Float64 | 500 | 856 | 1,042 | 1.22× |
+| Float64 | 2,000 | 31,343 | 66,055 | 2.11× |
+| Float64 | 5,000 | 361,960 | 933,761 | 2.58× |
+| Float32 | 2,000 | 26,633 | 42,844 | 1.61× |
+| Float32 | 5,000 | 178,014 | 514,360 | 2.89× |
 
 !!! note "Benchmark environment"
-    SparseArrays.jl v1.12.0 (SuiteSparse 7.8.3). Matrices have density 0.01. Source: [`bench_sparse.jl`](https://github.com/JuliaLinearAlgebra/AppleAccelerate.jl/blob/master/test/bench/bench_sparse.jl).
+    Unlike the other tables on this page, measured on an Apple M4 Pro, macOS 26.6, with
+    Julia 1.12.3 and AppleAccelerate.jl v0.9.0 (December 2026). SparseArrays.jl v1.12.0
+    (SuiteSparse 7.8.3). Matrices have density 0.01. Source: [`bench_sparse.jl`](https://github.com/JuliaLinearAlgebra/AppleAccelerate.jl/blob/master/test/bench/bench_sparse.jl).
 
 !!! warning "Benchmark limitations"
     These benchmarks use random sparse matrices (`sprandn`) which lack the structure found in real-world problems (e.g., banded, block-diagonal, or mesh-derived sparsity patterns). The matrix sizes tested (N up to 5,000–50,000) are also modest by sparse solver standards. Performance on structured problems from applications like FEM, circuit simulation, or graph analysis may differ significantly.
