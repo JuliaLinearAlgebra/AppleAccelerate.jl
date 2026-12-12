@@ -117,6 +117,10 @@ multi-threaded mode (Accelerate chooses the actual number of threads). Returns t
 resulting thread count as reported by [`get_num_threads`](@ref), which for the
 multi-threaded mode is Accelerate's chosen count rather than `n`. On macOS < 15 where the
 threading API is unavailable, warns and returns `1`.
+
+The setting belongs to the calling thread (Accelerate keeps it thread-local), applies to
+BLAS and LAPACK only, and does not limit libSparse. To cap the threads of both, set the
+environment variable `VECLIB_MAXIMUM_THREADS` before the first Accelerate computation.
 """
 function set_num_threads(n::Integer)
     n < 1 && throw(ArgumentError("number of threads must be ≥ 1"))

@@ -68,9 +68,9 @@ julia> rows = [1, 2, 3, 1]; cols = [1, 2, 3, 3]; vals = [10.0, 20.0, 30.0, 5.0];
 
 julia> B = AppleAccelerate.AASparseMatrix(rows, cols, vals, 3, 3)
 3×3 AppleAccelerate.AASparseMatrix{Float64}:
- 10.0   0.0   5.0
-  0.0  20.0   0.0
-  0.0   0.0  30.0
+ 10.0    ⋅    5.0
+   ⋅   20.0    ⋅
+   ⋅     ⋅   30.0
 
 julia> SparseMatrixCSC(B) == sparse(rows, cols, vals, 3, 3)
 true
@@ -150,6 +150,14 @@ nothing # hide
 | `istriu(A)` | Check if upper triangular |
 | `istril(A)` | Check if lower triangular |
 | `A[i, j]` | Element access |
+| `nonzeros(A)` | The stored values (no copy) |
+| `SparseMatrixCSC(A)` | The matrix as a `SparseMatrixCSC` (copies) |
+| `Matrix(A)`, `Array(A)` | The matrix as a dense `Matrix` (copies) |
+
+An `AASparseMatrix` is the storage that libSparse factorizes, not an `AbstractMatrix`.
+Besides the functions above, it supports products (`*`, `mul!`, `muladd!`),
+`transpose` and `adjoint`. For anything else (comparisons,
+slices, arithmetic, reductions), convert it with `SparseMatrixCSC(A)` or `Matrix(A)`.
 
 ## Complex-valued matrices
 
@@ -440,6 +448,18 @@ solve!(f, b, x, ws)
 nothing # hide
 ```
 
+## Threads
+
+libSparse is multithreaded: factorizations and products run on several cores by
+default, so results may differ in the last bits from one run to the next, as Apple
+[documents](https://developer.apple.com/documentation/accelerate/sparse-solvers-library).
+Neither `BLAS.set_num_threads` nor [`set_num_threads`](@ref AppleAccelerate.set_num_threads)
+changes this. The environment variable `VECLIB_MAXIMUM_THREADS` caps the threads of
+libSparse and of Accelerate's BLAS; `VECLIB_MAXIMUM_THREADS=1` gives single-threaded,
+reproducible results. Accelerate reads it once, so set it before the first sparse or BLAS
+computation, in the shell or in `ENV` before `using AppleAccelerate`. Changing it later
+may apply to some operations and not others.
+
 ## Sub-factor extraction (Q, R, L, D, P)
 
 Individual factors of a factorization can be extracted with
@@ -511,7 +531,10 @@ AppleAccelerate.solve
 AppleAccelerate.solve!
 AppleAccelerate.refactor!
 AppleAccelerate.LinearAlgebra.issuccess(::AppleAccelerate.AAFactorization)
+AppleAccelerate.is_factored
+AppleAccelerate.has_inertia
 AppleAccelerate.SparseArrays.nonzeros(::AppleAccelerate.AASparseMatrix)
+AppleAccelerate.Base.Matrix(::AppleAccelerate.AASparseMatrix)
 AppleAccelerate.AAPreconditioner
 AppleAccelerate.solve_workspace_size
 AppleAccelerate.subfactor

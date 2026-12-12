@@ -13,7 +13,9 @@
 
 using SparseArrays, LinearAlgebra, Printf
 
-# Force single-threaded for fair comparison
+# Force single-threaded for fair comparison. libSparse ignores set_num_threads, and
+# Accelerate reads VECLIB_MAXIMUM_THREADS once, before its first computation.
+ENV["VECLIB_MAXIMUM_THREADS"] = "1"
 BLAS.set_num_threads(1)
 
 # Timing helper: 1 warmup call + N timed runs, return minimum

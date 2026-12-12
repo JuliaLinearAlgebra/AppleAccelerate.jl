@@ -30,7 +30,9 @@ using AppleAccelerate
 
 ## Threading
 
-On macOS 26+, you can control BLAS threading:
+On macOS 15+, you can switch Accelerate's BLAS and LAPACK between single-threaded and
+multithreaded. The setting belongs to the calling thread. For an actual thread count, which
+also covers the sparse solvers, see [Threads](@ref) on the sparse page.
 
 | Function | Description |
 |----------|-------------|

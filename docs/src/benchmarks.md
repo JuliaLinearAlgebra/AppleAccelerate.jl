@@ -196,6 +196,12 @@ Single-threaded, Accelerate is roughly 6–13× faster for matrix multiply at mo
 
 Performance comparison of Apple Sparse Solvers vs SuiteSparse (CHOLMOD/UMFPACK). The sparse benchmark script runs SuiteSparse first (before loading AppleAccelerate), so SuiteSparse uses OpenBLAS internally, then loads AppleAccelerate and re-runs with Apple's sparse solvers. Source: [`bench_sparse.jl`](https://github.com/JuliaLinearAlgebra/AppleAccelerate.jl/blob/master/test/bench/bench_sparse.jl).
 
+!!! note "Threads"
+    The tables below were measured before the script set `VECLIB_MAXIMUM_THREADS=1`:
+    `set_num_threads(1)` does not limit libSparse (see [Threads](@ref)), so the Apple
+    solvers ran on their default threads, against single-threaded SuiteSparse. The script
+    now runs both single-threaded.
+
 ### Sparse Matrix-Vector Multiply (density=0.01)
 
 SuiteSparse CSC SpMV is 2.4–4.5× faster due to its simpler data layout:
