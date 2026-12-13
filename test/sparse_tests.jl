@@ -2157,6 +2157,19 @@ end
         GS = Matrix(S)' * Matrix(S)
         @test GS * AA.solve!(cs, copy(B5)) ≈ B5
         @test GS * AA.solve!(cs, copy(B5), Vector{UInt8}(undef, AA.solve_workspace_size(cs, 2))) ≈ B5
+        # in place with the QR of a view, which libSparse analyses as the matrix viewed:
+        # the solution has as many rows as the view has columns
+        for T in (Float64, ComplexF64)
+            Tc = sprandn(T, 9, 5, 0.6) + sparse(1:5, 1:5, T(5), 9, 5)
+            Ta = AA.AASparseMatrix(Tc)
+            for (A, M) in ((adjoint(Ta), Tc'), (adjoint(AA.AASparseMatrix(sparse(Tc'))), Tc), (Ta, Tc))
+                qv = AA.factor(A, :qr)
+                bv = rand(T, size(M, 1))
+                xb = AA.solve!(qv, [bv; zeros(T, max(size(M)...) - length(bv))])
+                @test length(xb) == size(M, 2)
+                @test xb ≈ Matrix(M) \ bv
+            end
+        end
     end
 
     @testset "workspace solves need a computed factorization" begin

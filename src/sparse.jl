@@ -835,6 +835,16 @@ for (T, sym) in _SOLVE_VEC_INPLACE_SYM
                                 arg2::StridedVector{$T})
         nrows = Int(arg1.symbolicFactorization.rowCount)
         ncols = Int(arg1.symbolicFactorization.columnCount)
+        # rowCount and columnCount are those of the matrix that libSparse analysed. A
+        # transpose is marked in one of two places: a QR of a transposed or adjoint view
+        # marks it in the attributes of its symbolic factorization, and an LU of one, like
+        # a solve with transpose(f), in the attributes of the factorization. As of macOS
+        # 26.6, libSparse solves with the transpose of the analysed matrix when exactly one
+        # of the two is marked, so the system's rows and columns are then swapped.
+        if xor((arg1.symbolicFactorization.attributes & ATT_TRANSPOSE) != 0,
+               (arg1.attributes & ATT_TRANSPOSE) != 0)
+            nrows, ncols = ncols, nrows
+        end
         # libSparse reads the RHS and writes the solution into the same buffer,
         # which must therefore hold at least max(rows, cols) elements. Validate
         # before the ccall so an undersized buffer can't be written out of bounds.
