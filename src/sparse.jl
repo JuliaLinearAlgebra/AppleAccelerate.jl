@@ -1856,50 +1856,55 @@ function _check_solve_dims(f::AAFactorization, b, x = nothing)
     return rows, cols
 end
 
-# Call `solve(factorization, args...)`, a libSparse solve with the factorization of `f`,
-# with `f` kept alive: the factorization is passed by value, and the finalizer of `f`
-# releases it. For QR, hold the lock of `f`: concurrent solves with one QR factorization
-# give wrong results.
-function _solving(solve::F, f::AAFactorization, args::Vararg{Any,N}) where {F,N}
+# Call `solve(fact, args...)`, a libSparse solve with `fact`, the factorization of `f` or
+# its transpose (see `_transposed`), with `f` kept alive: the factorization is passed by
+# value, and the finalizer of `f` releases it. For QR, hold the lock of `f`: concurrent
+# solves with one QR factorization give wrong results.
+function _solving(solve::F, f::AAFactorization{T}, fact::SparseOpaqueFactorization{T},
+                  args::Vararg{Any,N}) where {F,T,N}
     GC.@preserve f begin
         if _kind(f) == SparseFactorizationQR
             # lock and unlock rather than a closure, which would allocate on every solve
             lock(f._solve_lock)
             try
-                solve(f._factorization, args...)
+                solve(fact, args...)
             finally
                 unlock(f._solve_lock)
             end
         else
-            solve(f._factorization, args...)
+            solve(fact, args...)
         end
     end
     return nothing
 end
 
-# libSparse's LU factorizations of a transpose or an adjoint give wrong solutions for
-# several right-hand sides at once, and right ones for one at a time
-_by_column(f::AAFactorization, B::AbstractVecOrMat) =
-    size(B, 2) > 1 && _refactor_family(_kind(f)) == :LU && _view(f.matrixObj) !== :none
+# As of macOS 26.6, libSparse's LU factorizations of a transpose or an adjoint, and their
+# transposes, give wrong solutions for several right-hand sides at once, and right ones
+# for one at a time
+_by_column(f::AAFactorization, fact::SparseOpaqueFactorization, B::AbstractVecOrMat) =
+    size(B, 2) > 1 && _refactor_family(_kind(f)) == :LU && (fact.attributes & ATT_TRANSPOSE) != 0
 
-# x = A \ b, and in place, with the computed factorization `f` of A
-function _solve!(f::AAFactorization{T}, b::StridedVecOrMat{T}, x::StridedVecOrMat{T}) where T
-    if _by_column(f, b)
+# x = A \ b, and in place, with the computed factorization `f` of A, or with `fact`, the
+# factorization of its transpose or adjoint
+function _solve!(f::AAFactorization{T}, b::StridedVecOrMat{T}, x::StridedVecOrMat{T},
+                 fact::SparseOpaqueFactorization{T} = f._factorization) where T
+    if _by_column(f, fact, b)
         for j in axes(b, 2)
-            _solve!(f, view(b, :, j), view(x, :, j))
+            _solve!(f, view(b, :, j), view(x, :, j), fact)
         end
     else
-        _solving(SparseSolve, f, b, x)
+        _solving(SparseSolve, f, fact, b, x)
     end
     return x
 end
-function _solve!(f::AAFactorization{T}, xb::StridedVecOrMat{T}) where T
-    if _by_column(f, xb)
+function _solve!(f::AAFactorization{T}, xb::StridedVecOrMat{T},
+                 fact::SparseOpaqueFactorization{T} = f._factorization) where T
+    if _by_column(f, fact, xb)
         for j in axes(xb, 2)
-            _solve!(f, view(xb, :, j))
+            _solve!(f, view(xb, :, j), fact)
         end
     else
-        _solving(SparseSolve, f, xb)
+        _solving(SparseSolve, f, fact, xb)
     end
     return xb
 end
@@ -1914,6 +1919,9 @@ Equivalent to `f \\ b`.
 For a rectangular `A`, `x` is the least-squares solution (QR, for a tall `A`) or the
 minimum-norm solution (QR, for a wide `A`). A CholeskyAtA factorization solves
 `AᵀA x = b` (`AᴴA x = b` for complex `A`), so `b` has as many rows as `A` has columns.
+
+`transpose(f) \\ b` and `f' \\ b` (and `ldiv!` with them) solve `Aᵀx = b` and
+`Aᴴx = b` with the same factorization.
 """
 function solve(aa_fact::AAFactorization{T}, b::StridedVecOrMat{T}) where T<:vTypes
     _check_solve_dims(aa_fact, b)
@@ -1953,6 +1961,102 @@ function LinearAlgebra.ldiv!(x::StridedVecOrMat{T},
     factor!(aa_fact)
     _check_solve_dims(aa_fact, b, x)
     return _solve!(aa_fact, b, x)
+end
+
+"""
+    size(f::AAFactorization)
+
+The size of the system that `f` solves: that of its matrix `A`, or of `AᵀA` (`AᴴA`) for
+a CholeskyAtA factorization.
+"""
+Base.size(f::AAFactorization) = _solve_dims(f)
+Base.size(f::AAFactorization, d::Integer) = d <= 2 ? size(f)[d] : 1
+
+# ============================================================
+# Solves with the transpose and the adjoint (transpose(f) \ b, f' \ b)
+# ============================================================
+
+const _AATransposed{T} = Union{LinearAlgebra.TransposeFactorization{T,<:AAFactorization{T}},
+                               LinearAlgebra.AdjointFactorization{T,<:AAFactorization{T}}}
+
+# The factorization that solves with the transpose or the adjoint (`adjoint`) of the
+# matrix of `f`, and whether to solve with its conjugate instead, since conj(M) x = b
+# where M conj(x) = conj(b). libSparse marks the transpose and the adjoint in the
+# attributes of a factorization, but as of macOS 26.6 reads them by kind: LU reads either as the
+# transpose, and a complex QR either as the adjoint; Cholesky and LDLᵀ ignore them, and
+# CholeskyAtA gives wrong solutions with them. Each solve is one of those the kind
+# reads, or the conjugate of one.
+function _transposed(f::AAFactorization{T}, adjoint::Bool) where T
+    fact = f._factorization
+    kind = _kind(f)
+    if kind in _SYMMETRIC_KINDS || kind == SparseFactorizationCholeskyAtA
+        # the transpose of a Hermitian matrix is its conjugate, and the adjoint of a
+        # complex symmetric one; libSparse solves with the matrix itself
+        hermitian = kind == SparseFactorizationCholeskyAtA || ishermitian(f.matrixObj)
+        return fact, T <: Complex && hermitian != adjoint
+    end
+    # the view that libSparse solves with now: the matrix it factored (an LU of a view
+    # marks the view), transposed, and conjugated
+    att = fact.attributes
+    t = (att & ATT_TRANSPOSE) != 0
+    c = T <: Complex && t && (att & ATT_CONJUGATE_TRANSPOSE) != 0
+    # transposed, and for the adjoint conjugated
+    t, c = !t, T <: Complex && xor(c, adjoint)
+    # a complex QR marks the adjoint; the others the transpose
+    adjoint_mark = T <: Complex && kind == SparseFactorizationQR
+    mark = !t ? att_type(0) : adjoint_mark ? ATT_TRANSPOSE | ATT_CONJUGATE_TRANSPOSE : ATT_TRANSPOSE
+    marked = SparseOpaqueFactorization{T}(fact.status,
+        (att & ~(ATT_TRANSPOSE | ATT_CONJUGATE_TRANSPOSE)) | mark, fact.symbolicFactorization,
+        fact.userFactorStorage, fact.numericFactorization, fact.solveWorkspaceRequiredStatic,
+        fact.solveWorkspaceRequiredPerRHS)
+    return marked, t && adjoint_mark ? !c : c
+end
+
+# the transposed system: its right-hand side has as many rows as the solution of `f`
+function _check_transposed_dims(F::_AATransposed, b, x = nothing)
+    cols, rows = _solve_dims(parent(F))
+    size(b, 1) == rows || throw(DimensionMismatch(
+        "the right-hand side has $(size(b, 1)) rows; the factorization needs $rows"))
+    x === nothing || size(x, 1) == cols || throw(DimensionMismatch(
+        "the solution has $(size(x, 1)) rows; the factorization gives $cols"))
+    return rows, cols
+end
+
+function LinearAlgebra.ldiv!(x::StridedVecOrMat{T}, F::_AATransposed{T},
+                             b::StridedVecOrMat{T}) where T<:vTypes
+    f = parent(F)
+    _check_transposed_dims(F, b, x)
+    factor!(f)
+    _check_transposed_dims(F, b, x)   # the kind is known now
+    fact, conjugate = _transposed(f, F isa LinearAlgebra.AdjointFactorization)
+    conjugate || return _solve!(f, b, x, fact)
+    _solve!(f, conj(b), x, fact)
+    return conj!(x)
+end
+
+function LinearAlgebra.ldiv!(F::_AATransposed{T}, xb::StridedVecOrMat{T}) where T<:vTypes
+    f = parent(F)
+    factor!(f)
+    m, n = size(f.matrixObj)
+    xb isa StridedMatrix && m != n && throw(ArgumentError(
+        "an in-place solve with a rectangular factorization needs a vector: a matrix " *
+        "cannot hold both the right-hand side and the solution"))
+    fact, conjugate = _transposed(f, F isa LinearAlgebra.AdjointFactorization)
+    conjugate && conj!(xb)
+    try
+        _solve!(f, xb, fact)
+    finally
+        # conjugates the solution back, or the right-hand side if the solve threw
+        conjugate && conj!(xb)
+    end
+    return xb
+end
+
+function Base.:(\)(F::_AATransposed{T}, b::StridedVecOrMat{T}) where T<:vTypes
+    _check_transposed_dims(F, b)
+    factor!(parent(F))
+    _, cols = _check_transposed_dims(F, b)
+    return ldiv!(Array{T}(undef, cols, size(b)[2:end]...), F, b)
 end
 
 # ============================================================
@@ -2632,13 +2736,14 @@ function solve!(aa_fact::AAFactorization{T}, b::StridedVecOrMat{T},
     nrhs = b isa AbstractVector ? 1 : size(b, 2)
     _check_workspace(aa_fact, workspace, nrhs)
     # (a vector goes to libSparse as a one-column matrix)
-    if _by_column(aa_fact, b)
+    fact = aa_fact._factorization
+    if _by_column(aa_fact, fact, b)
         for j in 1:nrhs
             bj, xj = view(b, :, j:j), view(x, :, j:j)
-            _solving(_solve_ws!, aa_fact, bj, xj, workspace)
+            _solving(_solve_ws!, aa_fact, fact, bj, xj, workspace)
         end
     else
-        _solving(_solve_ws!, aa_fact, b, x, workspace)
+        _solving(_solve_ws!, aa_fact, fact, b, x, workspace)
     end
     return x
 end
@@ -2651,12 +2756,13 @@ function solve!(aa_fact::AAFactorization{T}, xb::StridedVecOrMat{T},
     _check_solve_dims(aa_fact, xb)
     nrhs = xb isa AbstractVector ? 1 : size(xb, 2)
     _check_workspace(aa_fact, workspace, nrhs)
-    if _by_column(aa_fact, xb)
+    fact = aa_fact._factorization
+    if _by_column(aa_fact, fact, xb)
         for j in 1:nrhs
-            _solving(_solve_ws!, aa_fact, view(xb, :, j:j), workspace)
+            _solving(_solve_ws!, aa_fact, fact, view(xb, :, j:j), workspace)
         end
     else
-        _solving(_solve_ws!, aa_fact, xb, workspace)
+        _solving(_solve_ws!, aa_fact, fact, xb, workspace)
     end
     return xb
 end

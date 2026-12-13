@@ -236,6 +236,8 @@ nothing # hide
 | `f \ b` | Equivalent to `solve(f, b)` |
 | `ldiv!(f, xb)` | Equivalent to `solve!(f, xb)` |
 | `ldiv!(x, f, b)` | Solve `Ax = b`, store result in `x` |
+| `transpose(f) \ b`, `f' \ b` | Solve `Aᵀx = b` or `Aᴴx = b` with the factorization of `A`; also `ldiv!` |
+| `size(f)` | The size of the system `f` solves: `A`'s, or `AᵀA`'s for CholeskyAtA |
 | `factor!(f)` | Explicitly compute the factorization |
 | `factor!(f, type)` | Compute factorization with specific type |
 | `is_factored(f)` | Whether `f` has been factorized |
@@ -536,6 +538,7 @@ AppleAccelerate.solve
 AppleAccelerate.solve!
 AppleAccelerate.refactor!
 AppleAccelerate.LinearAlgebra.issuccess(::AppleAccelerate.AAFactorization)
+Base.size(::AppleAccelerate.AAFactorization)
 AppleAccelerate.is_factored
 AppleAccelerate.has_inertia
 AppleAccelerate.SparseArrays.nonzeros(::AppleAccelerate.AASparseMatrix)

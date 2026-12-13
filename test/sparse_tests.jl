@@ -7,6 +7,8 @@ import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refac
 # One iteration of a solver that refactorizes a matrix whose values it updates in place
 # (as an interior-point method does): what it allocates. (A function, so that only the
 # calls are measured.)
+transposed_ldiv!(f, b) = ldiv!(transpose(f), b)
+
 function iteration_allocations(f, b, workspace, options, with_inertia)
     return @allocated begin
         AppleAccelerate.refactor!(f; options...)
@@ -2123,6 +2125,74 @@ end
         end
     end
 
+    @testset "transpose and adjoint solves $T" for T in (Float32, Float64, ComplexF32, ComplexF64)
+        AA = AppleAccelerate
+        T <: Complex && something(AA.get_macos_version(), v"0.0.0") < v"15.5" && continue
+        Random.seed!(5)
+        n = 12
+        R = sprand(T, n, n, 0.3) + T(n) * I
+        H = R + R' + 2n * I
+        Tl = sprand(T, n + 6, n, 0.3) + [T(n) * I; spzeros(T, 6, n)]
+        # (the matrix given to factor, the matrix it solves with, the kind)
+        cases = Any[(AASparseMatrix(R), R, :lu), (transpose(AASparseMatrix(R)), transpose(R), :lu),
+            (AASparseMatrix(R), R, :qr), (AASparseMatrix(Tl), Tl, :qr),
+            (AASparseMatrix(sparse(Tl')), sparse(Tl'), :qr), (adjoint(AASparseMatrix(Tl)), Tl', :qr),
+            (AASparseMatrix(Hermitian(H, :L)), H, :cholesky),
+            (AASparseMatrix(Hermitian(H, :U)), H, :ldlt),
+            (AASparseMatrix(Hermitian(H, :L)), H, AA.SparseFactorizationLDLTTPP),
+            (AASparseMatrix(Tl), Tl' * Tl, AA.SparseFactorizationCholeskyAtA)]
+        if T <: Complex
+            push!(cases, (adjoint(AASparseMatrix(R)), R', :qr),
+                  (adjoint(AASparseMatrix(Hermitian(H, :L))), H, :cholesky))
+            # (libSparse factors a complex symmetric matrix that is not Hermitian on macOS 26+)
+            if something(AA.get_macos_version(), v"0.0.0") >= v"26"
+                Sy = R + transpose(R) + 2n * I
+                push!(cases, (AASparseMatrix(Symmetric(Sy, :L)), Sy, :ldlt))
+            end
+        else
+            push!(cases, (adjoint(AASparseMatrix(R)), R', :lu))
+        end
+        for (A, M, kind) in cases, op in (transpose, adjoint)
+            f = AA.factor(A, kind)
+            Mop = Matrix(op(M))
+            @test size(op(f)) == size(Mop)
+            for B in (rand(T, size(Mop, 1)), rand(T, size(Mop, 1), 3))
+                X = Mop \ B
+                @test op(f) \ B ≈ X
+                @test ldiv!(similar(X), op(f), B) ≈ X
+                # in place: a vector of max(size(A)...) elements, or a matrix if square
+                m = max(size(Mop)..., size(f.matrixObj)...)
+                if B isa Vector
+                    @test ldiv!(op(f), [B; zeros(T, m - length(B))]) ≈ X
+                elseif size(f.matrixObj, 1) == size(f.matrixObj, 2)
+                    @test ldiv!(op(f), copy(B)) ≈ X
+                else
+                    @test_throws ArgumentError ldiv!(op(f), copy(B))
+                end
+            end
+        end
+        # computed on first use, and the size of the system solved
+        f = AAFactorization(R)
+        b = rand(T, n)
+        @test transpose(R) * (transpose(f) \ b) ≈ b
+        c = AA.factor(Tl, AA.SparseFactorizationCholeskyAtA)
+        @test size(c) == (n, n) && size(c, 2) == n && size(c, 3) == 1
+        q = AA.factor(Tl, :qr)
+        @test size(q) == size(Tl) && size(q, 1) == n + 6 && size(q, 2) == n
+        @test_throws DimensionMismatch AA.factor(Tl, :qr)' \ rand(T, n + 6)
+        @test_throws DimensionMismatch ldiv!(zeros(T, n), AA.factor(Tl, :qr)', rand(T, n))
+        # an in-place solve that throws leaves the right-hand side as it was, also when
+        # it solves through the conjugate (the transpose of a complex Hermitian matrix)
+        short = rand(T, n - 1)
+        saved = copy(short)
+        @test_throws DimensionMismatch ldiv!(transpose(AA.factor(AASparseMatrix(Hermitian(H, :L)))), short)
+        @test short == saved
+        # a failed factorization throws, as for the solves with it
+        bad = AA.factor(AASparseMatrix(Hermitian(-H, :L)), :cholesky; check = false)
+        @test_throws PosDefException bad' \ b
+        @test_throws PosDefException ldiv!(transpose(bad), copy(b))
+    end
+
     @testset "rectangular solves and CholeskyAtA" begin
         AA = AppleAccelerate
         Random.seed!(11)
@@ -2257,6 +2327,10 @@ end
             @test (@allocated ldiv!(f, B)) == 0
             @test (@allocated solve!(f, b, ws)) == 0
             @test (@allocated solve!(f, B, ws)) == 0
+            # and with the transpose (in a function, where Julia 1.11 elides the wrapper)
+            transposed_ldiv!(f, b); transposed_ldiv!(f, B)
+            @test (@allocated transposed_ldiv!(f, b)) == 0
+            @test (@allocated transposed_ldiv!(f, B)) == 0
         end
     end
 
