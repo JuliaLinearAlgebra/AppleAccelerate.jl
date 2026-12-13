@@ -253,7 +253,7 @@ nothing # hide
 |---------|--------|
 | `order` | `SparseOrderDefault`, `SparseOrderAMD`, `SparseOrderMetis`, `SparseOrderCOLAMD` |
 | `perm` | the pivot order of a Cholesky or LDLᵀ factorization, a permutation of `1:n`, in place of `order` (`factor` and `factor!` only) |
-| `scaling` | `SparseScalingDefault`, `SparseScalingUser` (no scaling, without a scaling vector), `SparseScalingEquilibriationInf`; on macOS 26+, `SparseScalingHungarianScalingOnly` and, for LU, `SparseScalingHungarianScalingAndOrdering` |
+| `scaling` | `SparseScalingDefault`, `SparseScalingUser` (no scaling), `SparseScalingEquilibriationInf`; on macOS 26+, `SparseScalingHungarianScalingOnly` and, for LU, `SparseScalingHungarianScalingAndOrdering`; or a vector of real scaling factors (`n` for Cholesky and LDLᵀ, `m + n` for LU) |
 | `pivot_tolerance` | relative pivot threshold, in `[0, 0.5]` (default `0.1` for `Float32`, `0.01` for `Float64`) |
 | `zero_tolerance` | pivots smaller in absolute value are zero (default `eps(real(T)) * 1e-4`) |
 
@@ -495,9 +495,10 @@ the L/U values a from-scratch LU would alter (requires macOS 15.5+). Distinct fr
 
 ## Introspection
 
-[`numeric_options`](@ref AppleAccelerate.numeric_options) and
-[`symbolic_options`](@ref AppleAccelerate.symbolic_options) read back the options
-libSparse recorded for a completed factorization.
+[`numeric_options`](@ref AppleAccelerate.numeric_options) reads back the numeric
+options of the factors a factorization holds, and
+[`symbolic_options`](@ref AppleAccelerate.symbolic_options) the symbolic options
+libSparse recorded for it.
 
 [`inertia`](@ref AppleAccelerate.inertia) returns the number of positive, zero and
 negative pivots of an LDLᵀ factorization — the signs of the eigenvalues of the

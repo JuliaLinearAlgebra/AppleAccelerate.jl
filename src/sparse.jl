@@ -1320,6 +1320,8 @@ mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
     const _numeric_options_ref::Base.RefValue{SparseNumericFactorOptions}
     # the 0-based order of `perm` that `_symbolic_options` points to, kept alive with it
     _user_order::Vector{Cint}
+    # the scaling vector that `_numeric_options` points to, kept alive with it
+    _scaling::Union{Vector{Float32},Vector{Float64}}
     # whether `_factorization`, if it failed, still holds its numeric factors (see `_release`)
     _held::Bool
 end
@@ -1329,7 +1331,7 @@ function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
     obj = AAFactorization(A, SparseOpaqueFactorization(T),
                           SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T), UInt8[],
                           ReentrantLock(), Ref(SparseOpaqueFactorization(T)),
-                          Ref(SparseNumericFactorOptions(T)), Cint[], false)
+                          Ref(SparseNumericFactorOptions(T)), Cint[], real(T)[], false)
     return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
         _release(aa_fact._factorization, aa_fact._held)
@@ -1534,6 +1536,20 @@ function _check_scaling(kind::SparseFactorization_t, A::AASparseMatrix, scaling)
     return
 end
 
+# A scaling vector: n entries for the Cholesky and LDLᵀ factorizations, the scaling of the
+# rows and columns, and m + n for LU, of the rows then of the columns. QR and CholeskyAtA
+# ignore it.
+function _check_scaling_vector(kind::SparseFactorization_t, A::AASparseMatrix,
+                               options::SparseNumericFactorOptions, scaling::Vector)
+    options.scaling == C_NULL && return
+    m, n = size(A)
+    len = kind in _SYMMETRIC_KINDS ? n : _refactor_family(kind) == :LU ? m + n :
+        throw(ArgumentError("$kind does not scale the matrix, so it takes no scaling vector"))
+    length(scaling) == len || throw(DimensionMismatch(
+        "the scaling vector of $kind for a $m×$n matrix has $len entries, got $(length(scaling))"))
+    return
+end
+
 # Release a numeric factorization. As of macOS 26.6, libSparse's SparseCleanup releases
 # only one whose status is Ok, but a failed factorization may still hold its numeric
 # factors: one from a new factorization of a matrix, or from an in-place refactorization,
@@ -1598,16 +1614,27 @@ function _symbolic_options_with(f::AAFactorization, order)
         s.ignoreRowsAndColumns, s.malloc, s.free, s.reportError)
 end
 
-function _numeric_options_with(f::AAFactorization, scaling, pivot_tolerance, zero_tolerance)
+# The numeric options, and the scaling vector they point to: a vector given as `scaling` is
+# copied (a new one, so that the stored options keep theirs until libSparse accepts it).
+function _numeric_options_with(f::AAFactorization{T}, scaling, pivot_tolerance,
+                               zero_tolerance) where T
     n = f._numeric_options
     pivot_tolerance === nothing || 0 <= pivot_tolerance <= 0.5 || throw(ArgumentError(
         "pivot_tolerance must be in [0, 0.5] (libSparse clamps it to that range), got $pivot_tolerance"))
     zero_tolerance === nothing || 0 <= zero_tolerance < Inf || throw(ArgumentError(
         "zero_tolerance must be finite and nonnegative, got $zero_tolerance"))
-    return SparseNumericFactorOptions(n.control,
-        something(scaling, n.scalingMethod), n.scaling,
+    method, vector = _scaling_with(f, scaling)
+    options = SparseNumericFactorOptions(n.control, method,
+        vector === f._scaling ? n.scaling : isempty(vector) ? C_NULL : Ptr{Cvoid}(pointer(vector)),
         Float64(something(pivot_tolerance, n.pivotTolerance)),
         Float64(something(zero_tolerance, n.zeroTolerance)))
+    return options, vector
+end
+_scaling_with(f::AAFactorization, ::Nothing) = (f._numeric_options.scalingMethod, f._scaling)
+_scaling_with(f::AAFactorization{T}, scaling::SparseScaling_t) where T = (scaling, real(T)[])
+function _scaling_with(f::AAFactorization{T}, scaling::AbstractVector{<:Real}) where T
+    isempty(scaling) && throw(ArgumentError("the scaling vector is empty"))
+    return SparseScalingUser, Vector{real(T)}(scaling)
 end
 
 const _OPTIONS_DOC = """
@@ -1619,11 +1646,15 @@ const _OPTIONS_DOC = """
   - `perm`: the pivot order of a Cholesky or LDLᵀ factorization, in place of
     `order`, as for CHOLMOD's `cholesky(A; perm)`: a permutation of `1:n`; row and
     column `perm[i]` of `A` are pivoted `i`-th. [`factor`](@ref) and `factor!` only.
-  - `scaling::SparseScaling_t`: matrix scaling (`SparseScalingDefault`,
-    `SparseScalingUser` without a scaling vector, i.e. no scaling,
-    `SparseScalingEquilibriationInf`, and on macOS 26+
-    `SparseScalingHungarianScalingOnly` and, for LU only,
-    `SparseScalingHungarianScalingAndOrdering`, which [`refactor!`](@ref) cannot reuse).
+  - `scaling`: matrix scaling, a `SparseScaling_t` (`SparseScalingDefault`,
+    `SparseScalingUser`, i.e. no scaling, `SparseScalingEquilibriationInf`, and on
+    macOS 26+ `SparseScalingHungarianScalingOnly` and, for LU only,
+    `SparseScalingHungarianScalingAndOrdering`, which [`refactor!`](@ref) cannot
+    reuse), or a vector of real scaling factors (`SparseScalingUser` with them): `n`
+    for Cholesky and LDLᵀ, of the rows and columns, and `m + n` for LU, of the rows
+    then of the columns; another length throws a `DimensionMismatch`. QR and
+    CholeskyAtA do not scale the matrix, so a vector throws an `ArgumentError` there,
+    as does an empty one. The vector is copied.
   - `pivot_tolerance`: relative pivot threshold of the pivoting factorizations
     (TPP, SPP), in `[0, 0.5]`; libSparse's default is `0.1` for `Float32` and
     `0.01` for `Float64`.
@@ -1707,7 +1738,8 @@ function factor!(aa_fact::AAFactorization{T},
     end
     if aa_fact._factorization.status == SparseYetToBeFactored
         sfopts = _symbolic_options_with(aa_fact, order)
-        nfopts = _numeric_options_with(aa_fact, scaling, pivot_tolerance, zero_tolerance)
+        nfopts, scaling_vector = _numeric_options_with(aa_fact, scaling, pivot_tolerance,
+                                                       zero_tolerance)
         if kind == SparseFactorizationTBD
             # Cholesky for Hermitian (incl. real symmetric); LU for square
             # non-Hermitian (macOS 15.5+); QR otherwise.
@@ -1725,6 +1757,7 @@ function factor!(aa_fact::AAFactorization{T},
         kind in _SYMMETRIC_KINDS && LinearAlgebra.checksquare(aa_fact.matrixObj)
         _check_storage(kind, aa_fact.matrixObj)
         _check_scaling(kind, aa_fact.matrixObj, nfopts.scalingMethod)
+        _check_scaling_vector(kind, aa_fact.matrixObj, nfopts, scaling_vector)
         _check_view(kind, aa_fact.matrixObj)
         _check_order(kind, sfopts.orderMethod)
         if perm !== nothing
@@ -1732,12 +1765,14 @@ function factor!(aa_fact::AAFactorization{T},
         end
         # matrixObj.matrix holds raw pointers into the CSC buffers; keep the
         # owning wrapper alive across the factorization call.
-        fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact.matrixObj.matrix, sfopts, nfopts)
+        fact = GC.@preserve aa_fact scaling_vector SparseFactor(kind, aa_fact.matrixObj.matrix,
+                                                                sfopts, nfopts)
         message = _take_reported_error()
         if fact.status == SparseStatusOk || (!check && _numerical_failure(fact))
             # with check = false, a failed factorization is kept; its symbolic
             # factorization, if any, stays valid for refactor!
             aa_fact._symbolic_options, aa_fact._numeric_options = sfopts, nfopts
+            aa_fact._scaling = scaling_vector
             aa_fact._factorization = fact
             aa_fact._held = true
         else
@@ -2156,8 +2191,11 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     # Hermitian matrix keeps its own.
     family = _refactor_family(aa_fact._factorization.symbolicFactorization.type)
     family == :Symmetric && T <: Complex && ishermitian(A) && (family = :Hermitian)
-    new_options = _numeric_options_with(aa_fact, scaling, pivot_tolerance, zero_tolerance)
+    new_options, scaling_vector = _numeric_options_with(aa_fact, scaling, pivot_tolerance,
+                                                        zero_tolerance)
     _check_scaling(aa_fact._factorization.symbolicFactorization.type, A, new_options.scalingMethod)
+    _check_scaling_vector(aa_fact._factorization.symbolicFactorization.type, A, new_options,
+                          scaling_vector)
     # The stored options are those libSparse applied to the current numeric factors
     # (they are stored only once applied), which its in-place refactorization keeps.
     # After a failed numeric factorization, libSparse's record of the options is not
@@ -2171,7 +2209,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         nfopts[] = new_options
         factref = aa_fact._factorization_ref
         factref[] = aa_fact._factorization
-        GC.@preserve A begin
+        GC.@preserve A scaling_vector begin
             _refactor_in_place!(factref, A.matrix, nfopts, family, aa_fact._workspace)
         end
         new_fact = factref[]
@@ -2189,8 +2227,8 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
             "a failed factorization that uses SparseScalingHungarianScalingAndOrdering " *
             "cannot be refactorized; build a new factorization with factor"))
         old_fact = aa_fact._factorization
-        new_fact = GC.@preserve A SparseFactor(old_fact.symbolicFactorization, A.matrix,
-                                               new_options)
+        new_fact = GC.@preserve A scaling_vector SparseFactor(old_fact.symbolicFactorization,
+                                                              A.matrix, new_options)
         message = _take_reported_error()
         if !(new_fact.status == SparseStatusOk || _numerical_failure(new_fact))
             # an argument error: keep the current factorization
@@ -2202,6 +2240,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         held = new_fact.status == SparseStatusOk
     end
     aa_fact._numeric_options = new_options
+    aa_fact._scaling = scaling_vector
     # store the result even if it failed: libSparse has overwritten the numeric factors
     aa_fact._factorization = new_fact
     aa_fact._held = held
@@ -3088,15 +3127,17 @@ end
 """
     numeric_options(f::AAFactorization) -> SparseNumericFactorOptions
 
-Read back the numeric-factorization options (scaling method, pivot/zero
-tolerances) that libSparse recorded for the completed factorization `f`. `f`
-must already be factored. `Float32`/`Float64`/`ComplexF32`/`ComplexF64`.
+The numeric-factorization options (scaling method and vector, pivot and zero
+tolerances) of the factors that `f` holds, as given to [`factor`](@ref) or
+[`refactor!`](@ref). `f` must be factored successfully.
+`Float32`/`Float64`/`ComplexF32`/`ComplexF64`.
 """
 function numeric_options(f::AAFactorization{T}) where {T<:vTypes}
     f._factorization.status == SparseStatusOk || throw(ArgumentError(
         "numeric_options requires a successful factorization; call factor! first, or " *
         "refactor! after a failed one"))
-    return _numeric_options(f._factorization)
+    # libSparse's own record is not updated by an in-place refactorization
+    return f._numeric_options
 end
 
 """

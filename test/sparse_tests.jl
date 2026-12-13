@@ -1775,6 +1775,51 @@ end
         @test AA.inertia(f) == (positive = n, zero = 0, negative = 0)
         @test Matrix(H) * AA.solve(f, b) ≈ b rtol = tol
     end
+    @testset "a scaling vector $T" for T in (Float32, Float64, ComplexF32, ComplexF64)
+        AA = AppleAccelerate
+        T <: Complex && something(AA.get_macos_version(), v"0.0.0") < v"15.5" && continue
+        Random.seed!(3)
+        n = 8
+        R = sprand(T, n, n, 0.4) + T(n) * I
+        H = R + R' + 2n * I
+        b = rand(T, n)
+        for (A, M, kind, len) in ((AASparseMatrix(Hermitian(H, :L)), H, :cholesky, n),
+                                  (AASparseMatrix(Hermitian(H, :L)), H, :ldlt, n),
+                                  (AASparseMatrix(R), R, :lu, 2n))
+            s = rand(len) .+ 1
+            f = AA.factor(A, kind; scaling = s)
+            @test AA.numeric_options(f).scalingMethod == AA.SparseScalingUser
+            # what libSparse recorded
+            @test AA.numeric_options(f) == AA._numeric_options(f._factorization)
+            @test M * (f \ b) ≈ b
+            s .= NaN                    # copied: changing it changes nothing
+            AA.refactor!(f)
+            @test M * (f \ b) ≈ b
+            # one given to refactor! is kept, for the next refactorization
+            AA.refactor!(f; scaling = rand(len) .+ 1)
+            @test AA.numeric_options(f).scaling == pointer(f._scaling)
+            GC.gc()
+            AA.refactor!(f)
+            @test M * (f \ b) ≈ b
+            # libSparse reads it, in a new factorization and in a refactorization
+            g = AA.factor(A, kind; scaling = fill(NaN, len), check = false)
+            @test !issuccess(g) || any(isnan, g \ b)
+            AA.refactor!(f; scaling = fill(NaN, len), check = false)
+            @test !issuccess(f) || any(isnan, f \ b)
+            AA.refactor!(f; scaling = rand(len) .+ 1)
+            @test M * (f \ b) ≈ b
+            # SparseScalingUser alone: no scaling
+            AA.refactor!(f; scaling = AA.SparseScalingUser)
+            @test M * (f \ b) ≈ b
+            @test_throws DimensionMismatch AA.factor(A, kind; scaling = ones(len + 1))
+            @test_throws DimensionMismatch AA.refactor!(f; scaling = ones(len - 1))
+            @test M * (f \ b) ≈ b
+        end
+        @test_throws ArgumentError AA.factor(R, :qr; scaling = ones(2n))
+        @test_throws ArgumentError AA.factor(R, AA.SparseFactorizationCholeskyAtA; scaling = ones(n))
+        @test_throws ArgumentError AA.factor(R, :lu; scaling = Float64[])
+    end
+
     @testset "refactor! guards: storage, QR of Hermitian storage, failed factor!" begin
         AA = AppleAccelerate
         n = 6
