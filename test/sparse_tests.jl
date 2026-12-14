@@ -2659,6 +2659,17 @@ end
         end
     end
 
+    @testset "enum values print their names" begin
+        AA = AppleAccelerate
+        @test string(AA.SparseFactorizationLDLTTPP) == "SparseFactorizationLDLTTPP"
+        @test "$(AA.SparseStatusFailed) and $(AA.SparseOrderAMD)" == "SparseStatusFailed and SparseOrderAMD"
+        @test sprint(print, AA.SparseScalingEquilibriationInf) == "SparseScalingEquilibriationInf"
+        # a value without a name prints its number
+        @test string(Core.bitcast(AA.SparseOrder_t, 0x63)) == "99"
+        # show is Base's, with the type
+        @test occursin("SparseFactorization_t", sprint(show, MIME"text/plain"(), AA.SparseFactorizationLU))
+    end
+
     @testset "a user pivot order (perm)" begin
         AA = AppleAccelerate
         # an arrow matrix: pivoting the hub (variable 1) first fills the whole factor,
