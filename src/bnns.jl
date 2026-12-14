@@ -1019,11 +1019,19 @@ _graph_rank(c, name, func) = Int(bnns_graph_context_get_tensor(c, name; func, fi
 
 # Normalise `name => value` collections (a pair, a tuple/vector of pairs, a Dict,
 # a NamedTuple) to `String`-keyed pairs.
+# A pair, tuple or NamedTuple gives a tuple, which keeps the type of each value.
 _name_pairs(x::Pair) = (String(first(x)) => last(x),)
-_name_pairs(x::Union{AbstractDict,NamedTuple}) = [String(k) => v for (k, v) in pairs(x)]
-_name_pairs(x::Union{Tuple,AbstractVector}) =
-    all(p -> p isa Pair, x) ? [String(first(p)) => last(p) for p in x] :
-        throw(ArgumentError("BNNS: expected `name => value` pairs"))
+_name_pairs(x::NamedTuple) = map((k, v) -> String(k) => v, keys(x), values(x))
+_name_pairs(x::Tuple) = map(_name_pair, x)
+_name_pairs(x::AbstractDict) = [String(k) => v for (k, v) in pairs(x)]
+_name_pairs(x::AbstractVector) = [_name_pair(p) for p in x]
+_name_pair(p::Pair) = String(first(p)) => last(p)
+_name_pair(_) = throw(ArgumentError("BNNS: expected `name => value` pairs"))
+
+# `f` applied to each element of `x`, a tuple through recursion, which compiles
+# for the type of each element
+_foreach_pair(f, x::Tuple) = (isempty(x) || (f(first(x)); _foreach_pair(f, Base.tail(x))); nothing)
+_foreach_pair(f, x) = (foreach(f, x); nothing)
 
 """
     bnns_graph_context_get_tensor(c, argument; func=nothing, fill_shapes=true) -> BNNSTensor
@@ -1130,9 +1138,22 @@ function bnns_graph_arguments(c::BNNSGraphContext; func = nothing)
     intents = bnns_graph_argument_intents(g, func)
     return map(names, intents) do name, intent
         t = bnns_graph_context_get_tensor(c, name; func, fill_shapes = true)
-        shape = ntuple(i -> max(Int(t.shape[i]), 0), Int(t.rank))
-        BNNSGraphArgument(name, intent, _julia_type(t.data_type), shape, reverse(shape))
+        _graph_argument(name, intent, t)
     end
+end
+
+# The argument `name` described by the tensor `t`. Each rank, up to the 8 of a BNNS
+# tensor, has its own branch, in which the shape has a length known at compile time.
+function _graph_argument(name::String, intent::Symbol, t::LA.BNNSTensor)
+    T = _julia_type(t.data_type)
+    r = Int(t.rank)
+    0 <= r <= 8 || throw(ArgumentError("BNNS: a tensor of rank $r"))
+    return Base.Cartesian.@nif 9 k -> r == k - 1 k -> _graph_argument(name, intent, T, t, Val(k - 1))
+end
+
+function _graph_argument(name, intent, T, t, ::Val{N}) where N
+    shape = ntuple(i -> max(Int(t.shape[i]), 0), Val(N))
+    return BNNSGraphArgument(name, intent, T, shape, reverse(shape))
 end
 
 bnns_graph_arguments(g::BNNSGraph; func = nothing) =
@@ -1152,38 +1173,61 @@ writes the arrays' memory directly.
 Pass a reusable page-aligned `workspace` from [`bnns_graph_workspace`](@ref) to
 keep repeated calls allocation-free. A context must not be run from two threads at
 once.
+
+Given as pairs, a tuple of pairs or a `NamedTuple`, the arrays keep their types, so
+that the call compiles without runtime dispatch, as `juliac --trim` requires; a `Dict`
+or a vector of pairs holds them as an abstract type. [`bnns_graph_run`](@ref), which
+returns a `Dict{String,Array}`, cannot be compiled by `juliac --trim`.
 """
 function bnns_graph_run!(c::BNNSGraphContext, outputs, inputs; func = nothing,
                          workspace::Vector{UInt8} = UInt8[])
     info = bnns_graph_arguments(c; func)
-    given = Dict{String,Array}()
-    for (src, isout) in ((outputs, true), (inputs, false)), (k, A) in _name_pairs(src)
-        i = findfirst(a -> a.name == k, info)
-        i === nothing && throw(ArgumentError(
-            "BNNS: graph has no argument named $(repr(k)); arguments are $([a.name for a in info])"))
-        a = info[i]
-        (isout ? a.intent !== :in : a.intent !== :out) || throw(ArgumentError(
-            "BNNS: $(repr(k)) is an $(a.intent === :in ? "input" : "output"), passed as an $(isout ? "output" : "input")"))
-        haskey(given, k) && throw(ArgumentError("BNNS: argument $(repr(k)) supplied more than once"))
-        A isa Array || throw(ArgumentError(
-            "BNNS: argument $(repr(k)) must be a dense Array, got $(typeof(A)); collect it first"))
-        eltype(A) === a.eltype || throw(ArgumentError(
-            "BNNS: argument $(repr(k)) must have element type $(a.eltype), got $(eltype(A))"))
-        (ndims(A) == length(a.size) && all(d -> a.size[d] == 0 || a.size[d] == size(A, d), 1:ndims(A))) ||
-            throw(DimensionMismatch("BNNS: argument $(repr(k)) must have size $(a.size) " *
-                "(model shape $(a.shape), reversed for column-major storage), got $(size(A))"))
-        given[k] = A
-    end
-    missing_args = [a.name for a in info if !haskey(given, a.name)]
-    isempty(missing_args) || throw(ArgumentError("BNNS: missing graph arguments $(missing_args)"))
-    arrays = Array[given[a.name] for a in info]
-    GC.@preserve arrays begin
-        args = [LA.bnns_graph_argument_t(Ptr{Cvoid}(pointer(A)), Csize_t(sizeof(A))) for A in arrays]
+    outs = _name_pairs(outputs)
+    ins = _name_pairs(inputs)
+    args = Vector{LA.bnns_graph_argument_t}(undef, length(info))
+    given = falses(length(info))
+    GC.@preserve outs ins begin
+        _foreach_pair(p -> _graph_argument!(args, given, info, first(p), last(p), true), outs)
+        _foreach_pair(p -> _graph_argument!(args, given, info, first(p), last(p), false), ins)
+        all(given) || throw(ArgumentError("BNNS: missing graph arguments " *
+            join(("\"" * info[i].name * "\"" for i in eachindex(info) if !given[i]), ", ")))
         _bnns_check(LA.BNNSGraphContextSetArgumentType(c.ctx,
             LA.BNNSGraphArgumentType(LA.BNNSGraphArgumentTypePointer)), "BNNSGraphContextSetArgumentType")
         bnns_graph_execute!(c, args; func, workspace)
     end
     return outputs
+end
+
+# `d` as a tuple prints, from a loop over its entries
+function _dims_string(@nospecialize(d::Dims))
+    s = "("
+    for i in 1:length(d)
+        s *= (i == 1 ? "" : ", ") * string(d[i]::Int)
+    end
+    return s * (length(d) == 1 ? ",)" : ")")
+end
+
+# Check the array `A` given for the argument named `k`, as an output if `isout`, and put
+# a pointer to it in its place in `args`.
+function _graph_argument!(args::Vector{LA.bnns_graph_argument_t}, given::BitVector,
+                         info::Vector{BNNSGraphArgument}, k::String, A, isout::Bool)
+    i = findfirst(a -> a.name == k, info)
+    i === nothing && throw(ArgumentError("BNNS: graph has no argument named \"$k\"; arguments are " *
+        join(("\"" * a.name * "\"" for a in info), ", ")))
+    a = info[i]
+    (isout ? a.intent !== :in : a.intent !== :out) || throw(ArgumentError(
+        "BNNS: \"$k\" is an $(a.intent === :in ? "input" : "output"), passed as an $(isout ? "output" : "input")"))
+    given[i] && throw(ArgumentError("BNNS: argument \"$k\" supplied more than once"))
+    A isa Array || throw(ArgumentError(
+        "BNNS: argument \"$k\" must be a dense Array, got $(typeof(A)); collect it first"))
+    eltype(A) === a.eltype || throw(ArgumentError(
+        "BNNS: argument \"$k\" must have element type $(a.eltype), got $(eltype(A))"))
+    (ndims(A) == length(a.size) && all(d -> a.size[d] == 0 || a.size[d] == size(A, d), 1:ndims(A))) ||
+        throw(DimensionMismatch("BNNS: argument \"$k\" must have size $(_dims_string(a.size)) " *
+            "(model shape $(_dims_string(a.shape)), reversed for column-major storage), got $(size(A))"))
+    args[i] = LA.bnns_graph_argument_t(Ptr{Cvoid}(pointer(A)), Csize_t(sizeof(A)))
+    given[i] = true
+    return nothing
 end
 
 """
