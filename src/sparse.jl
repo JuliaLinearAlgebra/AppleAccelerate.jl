@@ -1983,6 +1983,8 @@ function solve!(aa_fact::AAFactorization{T}, xb::StridedVecOrMat{T}) where T<:vT
     xb isa StridedMatrix && m != n && throw(ArgumentError(
         "an in-place solve with a rectangular factorization needs a vector: a matrix " *
         "cannot hold both the right-hand side and the solution"))
+    # (a rectangular system takes a vector of max(m, n) elements, which the solve checks)
+    m == n && _check_solve_dims(aa_fact, xb)
     return _solve!(aa_fact, xb) # written in imitation of KLU.jl, which also returns
 end
 
@@ -2076,6 +2078,7 @@ function LinearAlgebra.ldiv!(F::_AATransposed{T}, xb::StridedVecOrMat{T}) where 
     xb isa StridedMatrix && m != n && throw(ArgumentError(
         "an in-place solve with a rectangular factorization needs a vector: a matrix " *
         "cannot hold both the right-hand side and the solution"))
+    m == n && _check_transposed_dims(F, xb)
     fact, conjugate = _transposed(f, F isa LinearAlgebra.AdjointFactorization)
     conjugate && conj!(xb)
     try

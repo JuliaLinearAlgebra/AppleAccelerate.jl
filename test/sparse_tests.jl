@@ -2232,6 +2232,13 @@ end
         saved = copy(short)
         @test_throws DimensionMismatch ldiv!(transpose(AA.factor(AASparseMatrix(Hermitian(H, :L)))), short)
         @test short == saved
+        # an in-place solve of a square system checks the rows of the right-hand side
+        for kind in (:qr, :lu, :cholesky, :ldlt)
+            g = AA.factor(kind in (:qr, :lu) ? AASparseMatrix(R) : AASparseMatrix(Hermitian(H, :L)), kind)
+            for op in (identity, transpose, adjoint), xb in (rand(T, n - 1, 2), rand(T, n + 1, 2), rand(T, n + 1))
+                @test_throws DimensionMismatch ldiv!(op(g), copy(xb))
+            end
+        end
         # a failed factorization throws, as for the solves with it
         bad = AA.factor(AASparseMatrix(Hermitian(-H, :L)), :cholesky; check = false)
         @test_throws PosDefException bad' \ b
