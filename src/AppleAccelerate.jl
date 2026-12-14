@@ -159,6 +159,10 @@ function get_num_threads()::LinearAlgebra.BlasInt
     end
 end
 
+# Whether this process builds an image with `juliac --trim`. Generated, so that it is a
+# constant where it is compiled: `false` in a Julia session, `true` in such a build.
+@generated _trimming() = @static(hasfield(Base.JLOptions, :trim) ? (Base.JLOptions().trim != 0) : false)
+
 function __init__()
     @static !Sys.isapple() && return
     _macos_version[] = _read_macos_version()

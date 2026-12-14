@@ -20,18 +20,18 @@ using .LibAccelerate:
 # integrand and a slot for any exception it throws, so the error can be carried
 # back across the C QUADPACK frames and rethrown in `integrate` (throwing
 # directly through the C frames is undefined behavior).
-mutable struct _QuadratureBox
-    const f::Any
+mutable struct _QuadratureBox{F}
+    const f::F
     err::Any
 end
 
 # Top-level (non-closure) callback for Accelerate's batched integrand evaluation. We recover
 # the Julia integrand from the C `fun_arg` user-pointer rather than closing over it, because
 # closure `@cfunction` is unsupported on macOS/aarch64 before Julia 1.12; this trampoline
-# works on all supported platforms. `arg` points to a `Ref{Any}` boxing a `_QuadratureBox`.
-function _quadrature_trampoline(arg::Ptr{Cvoid}, n::Csize_t,
-                                x::Ptr{Cdouble}, y::Ptr{Cdouble})
-    box = unsafe_pointer_to_objref(arg)[]::_QuadratureBox
+# works on all supported platforms. `box` is the `_QuadratureBox` that the user-pointer
+# points to, of a type known where the callback is created.
+function _quadrature_trampoline(box::_QuadratureBox{F}, n::Csize_t,
+                                x::Ptr{Cdouble}, y::Ptr{Cdouble}) where F
     xs  = unsafe_wrap(Array, x, (Int(n),))
     out = unsafe_wrap(Array, y, (Int(n),))
     # If a previous batch already errored, stop evaluating; just fill sentinels.
@@ -99,11 +99,40 @@ function integrate(f, a::Real, b::Real;
                    reltol::Real = 1e-8,
                    max_intervals::Integer = 200,
                    qag_points::Integer = 0)
+    # The box of the integrand's own type gives a trampoline for each integrand, compiled on
+    # its first call; that of `Any` one trampoline for every integrand, which calls it
+    # through dynamic dispatch.
+    box = _trimming() ? _QuadratureBox{typeof(f)}(f, nothing) : _QuadratureBox{Any}(f, nothing)
+    return _integrate(box, Float64(a), Float64(b), integrator, Float64(abstol),
+                      Float64(reltol), Int(max_intervals), Int(qag_points))
+end
 
+function _integrate(box::_QuadratureBox{F}, a::Float64, b::Float64, integrator::Symbol,
+                    abstol::Float64, reltol::Float64, max_intervals::Int,
+                    qag_points::Int) where F
+    # Pass the integrand to the top-level trampoline via the C user-pointer, the address of
+    # the `_QuadratureBox` (pointer_from_objref needs a mutable object); GC.@preserve keeps
+    # it alive across the ccall. The box also carries back any exception the integrand
+    # throws so we can rethrow it without unwinding through C.
+    cb = @cfunction(_quadrature_trampoline, Cvoid,
+                    (Ref{_QuadratureBox{F}}, Csize_t, Ptr{Cdouble}, Ptr{Cdouble}))
+    result = GC.@preserve box _integrate(cb, pointer_from_objref(box), a, b, integrator,
+                                         abstol, reltol, max_intervals, qag_points)
+
+    # If the integrand threw during evaluation, surface that error now (rather
+    # than returning a meaningless value/status).
+    captured = box.err
+    captured === nothing || throw(captured)
+    return result
+end
+
+function _integrate(cb::Ptr{Cvoid}, box::Ptr{Cvoid}, a::Float64, b::Float64,
+                    integrator::Symbol, abstol::Float64, reltol::Float64,
+                    max_intervals::Int, qag_points::Int)
     intg = integrator === :qng  ? QUADRATURE_INTEGRATE_QNG  :
            integrator === :qag  ? QUADRATURE_INTEGRATE_QAG  :
            integrator === :qags ? QUADRATURE_INTEGRATE_QAGS :
-           throw(ArgumentError("unknown integrator $(repr(integrator)); use :qng, :qag, or :qags"))
+           throw(ArgumentError("unknown integrator :$(integrator); use :qng, :qag, or :qags"))
 
     # For QAG, only the six Gauss-Kronrod rules below are valid; any other nonzero
     # value makes the library silently return value = 0.0, so reject it up front.
@@ -115,32 +144,17 @@ function integrate(f, a::Real, b::Real;
     # finite intervals and would otherwise silently return a meaningless result.
     if (isinf(a) || isinf(b)) && intg != QUADRATURE_INTEGRATE_QAGS
         throw(ArgumentError("infinite bounds (±Inf) require integrator=:qags; " *
-                            "got integrator=$(repr(integrator))"))
+                            "got integrator=:$(integrator)"))
     end
 
-    # Pass the integrand to the top-level trampoline via the C user-pointer. `fbox` boxes a
-    # mutable `_QuadratureBox` in a Ref so we can take its address (pointer_from_objref needs a
-    # mutable object); GC.@preserve keeps it alive across the ccall. The box also carries back
-    # any exception the integrand throws so we can rethrow it without unwinding through C.
-    cb = @cfunction(_quadrature_trampoline, Cvoid,
-                    (Ptr{Cvoid}, Csize_t, Ptr{Cdouble}, Ptr{Cdouble}))
-    fbox = Ref{Any}(_QuadratureBox(f, nothing))
-    fun = Ref(quadrature_integrate_function(cb, pointer_from_objref(fbox)))
+    fun = Ref(quadrature_integrate_function(cb, box))
     opts = Ref(quadrature_integrate_options(
-        intg, Float64(abstol), Float64(reltol),
-        Csize_t(qag_points), Csize_t(max_intervals)))
+        intg, abstol, reltol, Csize_t(qag_points), Csize_t(max_intervals)))
     status = Ref(QUADRATURE_SUCCESS)
     abserr = Ref{Cdouble}(0.0)
 
-    value = GC.@preserve fbox fun opts status abserr begin
-        quadrature_integrate(fun, Float64(a), Float64(b), opts,
-                             status, abserr, Csize_t(0), C_NULL)
+    value = GC.@preserve fun opts status abserr begin
+        quadrature_integrate(fun, a, b, opts, status, abserr, Csize_t(0), C_NULL)
     end
-
-    # If the integrand threw during evaluation, surface that error now (rather
-    # than returning a meaningless value/status).
-    captured = (fbox[]::_QuadratureBox).err
-    captured === nothing || throw(captured)
-
     return (value = value, abserr = abserr[], status = status[])
 end
