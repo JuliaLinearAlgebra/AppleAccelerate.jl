@@ -305,12 +305,12 @@ Top-`K` values and their 0-based indices along Julia dimension `dim` via
 Supported element types: `Float32`, `Float16`, `Int8`, `Int16`, `Int32`,
 `UInt8`, `UInt16` (BNNS rejects the wider integer types).
 """
-function bnns_topk(input::Array{T}, K::Integer; dim::Integer = 1) where {T<:_BNNSTopKTypes}
-    1 <= dim <= ndims(input) || throw(ArgumentError("BNNS: dim $dim out of range for a $(ndims(input))-D array"))
+function bnns_topk(input::Array{T,N}, K::Integer; dim::Integer = 1) where {T<:_BNNSTopKTypes,N}
+    1 <= dim <= N || throw(ArgumentError("BNNS: dim $dim out of range for a $N-D array"))
     1 <= K <= size(input, dim) || throw(ArgumentError("BNNS: K = $K out of range 1:$(size(input, dim))"))
-    osz = collect(size(input)); osz[dim] = K
-    vals = Array{T}(undef, osz...)
-    inds = Array{Int32}(undef, osz...)
+    osz = ntuple(d -> d == dim ? Int(K) : size(input, d), Val(N))
+    vals = Array{T,N}(undef, osz)
+    inds = Array{Int32,N}(undef, osz)
     di = _desc(input); dv = _desc(vals); dind = _desc(inds)
     GC.@preserve input vals inds begin
         _bnns_check(LA.BNNSDirectApplyTopK(Csize_t(K), Csize_t(dim - 1), Csize_t(1),
@@ -333,13 +333,12 @@ sums saturate at `floatmax(Float16)` = 65504) and `Int32`. For `Int32` only the
 reductions that are exact in integers are offered (`:sum`, `:max`, `:min`,
 `:sumsquare`, `:l1`, `:product`); `:mean`, `:l2` and `:logsumexp` throw.
 """
-function bnns_reduce(func::Symbol, input::Array{T}; dim::Integer = 1) where {T<:_BNNSReduceTypes}
-    haskey(_BNNS_REDUCE, func) || throw(ArgumentError("BNNS: unsupported reduce $(repr(func))"))
+function bnns_reduce(func::Symbol, input::Array{T,N}; dim::Integer = 1) where {T<:_BNNSReduceTypes,N}
+    haskey(_BNNS_REDUCE, func) || throw(ArgumentError("BNNS: unsupported reduce :$(func)"))
     (T === Int32 && func in (:mean, :l2, :logsumexp)) && throw(ArgumentError(
-        "BNNS: reduce $(repr(func)) is not exact for Int32 input; convert to Float32 first"))
+        "BNNS: reduce :$(func) is not exact for Int32 input; convert to Float32 first"))
     1 <= dim <= ndims(input) || throw(ArgumentError("BNNS: dim $dim out of range for a $(ndims(input))-D array"))
-    osz = collect(size(input)); osz[dim] = 1
-    O = zeros(T, osz...)
+    O = zeros(T, ntuple(d -> d == dim ? 1 : size(input, d), Val(N)))
     di = _desc(input); do_ = _desc(O)
     lp = Ref(LA.BNNSLayerParametersReduction(di, do_, _empty_desc(),
             LA.BNNSReduceFunction(_BNNS_REDUCE[func]), 0.0f0))

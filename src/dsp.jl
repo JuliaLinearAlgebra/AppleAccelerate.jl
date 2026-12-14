@@ -631,8 +631,8 @@ wiener
 Generate a Blackman window of the given length.
 Wraps [`vDSP_blkman_window`](https://developer.apple.com/documentation/accelerate/vdsp_blkman_window).
 """
-function blackman(length::Int, rtype::DataType=Float64)
-    result::Vector{rtype} = Array{rtype}(undef, length)
+function blackman(length::Int, ::Type{rtype}=Float64) where rtype
+    result = Vector{rtype}(undef, length)
     blackman!(result, length, 0)
 end
 
@@ -642,8 +642,8 @@ end
 Generate a Hamming window of the given length.
 Wraps [`vDSP_hamm_window`](https://developer.apple.com/documentation/accelerate/vdsp_hamm_window).
 """
-function hamming(length::Int, rtype::DataType=Float64)
-    result::Vector{rtype} = Array{rtype}(undef, length)
+function hamming(length::Int, ::Type{rtype}=Float64) where rtype
+    result = Vector{rtype}(undef, length)
     hamming!(result, length, 0)
 end
 
@@ -653,8 +653,8 @@ end
 Generate a Hanning window of the given length.
 Wraps [`vDSP_hann_window`](https://developer.apple.com/documentation/accelerate/vdsp_hann_window).
 """
-function hanning(length::Int, rtype::DataType=Float64)
-    result::Vector{rtype} = Array{rtype}(undef, length)
+function hanning(length::Int, ::Type{rtype}=Float64) where rtype
+    result = Vector{rtype}(undef, length)
     hanning!(result, length, 0)
 end
 
