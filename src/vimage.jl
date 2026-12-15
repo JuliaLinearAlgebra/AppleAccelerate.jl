@@ -865,6 +865,15 @@ function histogramCalculation_PlanarF(src::AbstractMatrix{Float32}, entries::Int
     return Int.(hist)
 end
 
+# The four channel histograms as the columns of a matrix
+function _histogram_matrix(chans::Vector{Vector{Csize_t}})
+    H = Matrix{Int}(undef, length(chans[1]), length(chans))
+    for j in eachindex(chans), i in eachindex(chans[j])
+        H[i, j] = Int(chans[j][i])
+    end
+    return H
+end
+
 """
     histogramCalculation_ARGB8888(src) -> Matrix{Int}   # 256 × 4 (columns A,R,G,B)
 
@@ -880,7 +889,7 @@ function histogramCalculation_ARGB8888(src::AbstractArray{UInt8,3})
         end
     end
     _check(err, "vImageHistogramCalculation_ARGB8888")
-    return hcat((Int.(c) for c in chans)...)
+    return _histogram_matrix(chans)
 end
 
 """
@@ -900,7 +909,7 @@ function histogramCalculation_ARGBFFFF(src::AbstractArray{Float32,3}, entries::I
         end
     end
     _check(err, "vImageHistogramCalculation_ARGBFFFF")
-    return hcat((Int.(c) for c in chans)...)
+    return _histogram_matrix(chans)
 end
 
 # Equalization / ContrastStretch : simple integer formats are (src, dest, flags).

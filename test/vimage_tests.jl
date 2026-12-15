@@ -121,6 +121,9 @@ end
     @test all(ha[4, :] .== 24)
     hf = V.histogramCalculation_PlanarF(fill(0.5f0, 4, 6), 10, 0f0, 1f0)
     @test sum(hf) == 24
+    haf = V.histogramCalculation_ARGBFFFF(fill(0.5f0, 4, 4, 6), 10, 0f0, 1f0)
+    @test size(haf) == (10, 4) && haf isa Matrix{Int}
+    @test all(sum(haf; dims = 1) .== 24) && all(haf[6, :] .== 24)
     # equalization / contrast stretch run and preserve shape
     @test size(V.equalization_Planar8(planar8())) == (W, H)
     @test size(V.contrastStretch_Planar8(planar8())) == (W, H)

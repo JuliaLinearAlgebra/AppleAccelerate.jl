@@ -155,7 +155,7 @@ function get_num_threads()::LinearAlgebra.BlasInt
     elseif retval == BLAS_THREADING_MULTI_THREADED
         return ccall((:APPLE_NTHREADS, libacc), LinearAlgebra.BlasInt, ())
     else
-        error("AppleAccelerate: BLASGetThreading returned unexpected value: $(retval)")
+        error("AppleAccelerate: BLASGetThreading returned unexpected value: $(Integer(retval))")
     end
 end
 

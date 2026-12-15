@@ -994,11 +994,12 @@ function bnns_graph_context_set_dynamic_shapes!(c::BNNSGraphContext, shapes; fun
     names = bnns_graph_argument_names(c.graph, func)
     intents = bnns_graph_argument_intents(c.graph, func)
     bufs = Vector{UInt64}[UInt64[] for _ in names]
-    for (k, dims) in _name_pairs(shapes)
+    _foreach_pair(_name_pairs(shapes)) do (k, dims)
         i = findfirst(==(k), names)
-        i === nothing && throw(ArgumentError("BNNS: graph has no argument named $(repr(k)); arguments are $(names)"))
-        intents[i] === :out && throw(ArgumentError("BNNS: $(repr(k)) is an output; only input shapes can be set"))
-        bufs[i] = UInt64[reverse(collect(dims))...]
+        i === nothing && throw(ArgumentError("BNNS: graph has no argument named \"$k\"; arguments are " *
+            join(("\"" * n * "\"" for n in names), ", ")))
+        intents[i] === :out && throw(ArgumentError("BNNS: \"$k\" is an output; only input shapes can be set"))
+        bufs[i] = UInt64[dims[j] for j in length(dims):-1:1]
     end
     # Outputs get a rank-sized buffer so BNNS can report their deduced shape back.
     for i in eachindex(names)
@@ -1011,8 +1012,19 @@ function bnns_graph_context_set_dynamic_shapes!(c::BNNSGraphContext, shapes; fun
         st < 0 && error("BNNSGraphContextSetDynamicShapes failed with status $st")
     end
     info = bnns_graph_arguments(c; func)
-    return [names[i] => (intents[i] === :out ? Tuple(Int.(reverse(bufs[i]))) : info[i].size)
-            for i in eachindex(names)]
+    return Pair{String,Dims}[intents[i] === :out ? _shape_pair(names[i], bufs[i]) :
+                             _shape_pair(names[i], info[i].size) for i in eachindex(names)]
+end
+
+# `name => d`, with `d` the shape BNNS reports in `b` (reversed for column-major
+# storage), or a shape `d` already. Each rank, up to the 8 of a BNNS tensor, has its own
+# branch, in which the shape has a length known at compile time.
+_shape_pair(name::String, b::Vector{UInt64}) =
+    _shape_pair(name, length(b), j -> Int(b[length(b) + 1 - j]))
+_shape_pair(name::String, @nospecialize(d::Dims)) = _shape_pair(name, length(d), j -> getfield(d, j)::Int)
+function _shape_pair(name::String, n::Int, entry::F) where F
+    0 <= n <= 8 || throw(ArgumentError("BNNS: a tensor of rank $n"))
+    return Base.Cartesian.@nif 9 k -> n == k - 1 k -> Pair{String,Dims}(name, ntuple(entry, Val(k - 1)))
 end
 
 _graph_rank(c, name, func) = Int(bnns_graph_context_get_tensor(c, name; func, fill_shapes = false).rank)
@@ -1196,15 +1208,6 @@ function bnns_graph_run!(c::BNNSGraphContext, outputs, inputs; func = nothing,
         bnns_graph_execute!(c, args; func, workspace)
     end
     return outputs
-end
-
-# `d` as a tuple prints, from a loop over its entries
-function _dims_string(@nospecialize(d::Dims))
-    s = "("
-    for i in 1:length(d)
-        s *= (i == 1 ? "" : ", ") * string(d[i]::Int)
-    end
-    return s * (length(d) == 1 ? ",)" : ")")
 end
 
 # Check the array `A` given for the argument named `k`, as an output if `isout`, and put

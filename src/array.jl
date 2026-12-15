@@ -21,13 +21,21 @@
 end
 @inline _iscontiguous(::DenseArray) = true
 
-function _check_contiguous(As::StridedArray...)
-    for A in As
-        _iscontiguous(A) || throw(ArgumentError(
-            "this operation requires contiguous (unit-stride) arrays, but got an " *
-            "array with strides $(strides(A)); copy the data first (e.g. with `collect`)"))
+# `d` as a tuple prints, from a loop over its entries
+function _dims_string(@nospecialize(d::Dims))
+    s = "("
+    for i in 1:length(d)
+        s *= (i == 1 ? "" : ", ") * string(d[i]::Int)
     end
-    return nothing
+    return s * (length(d) == 1 ? ",)" : ")")
+end
+
+_check_contiguous() = nothing
+function _check_contiguous(A::StridedArray, As::Vararg{StridedArray,N}) where N
+    _iscontiguous(A) || throw(ArgumentError(
+        "this operation requires contiguous (unit-stride) arrays, but got an " *
+        "array with strides $(_dims_string(strides(A))); copy the data first (e.g. with `collect`)"))
+    return _check_contiguous(As...)
 end
 
 @inline function _check_unit_stride(A::StridedVector, name::Symbol)
