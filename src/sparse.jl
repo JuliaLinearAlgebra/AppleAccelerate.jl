@@ -835,6 +835,16 @@ for (T, sym) in _SOLVE_VEC_INPLACE_SYM
                                 arg2::StridedVector{$T})
         nrows = Int(arg1.symbolicFactorization.rowCount)
         ncols = Int(arg1.symbolicFactorization.columnCount)
+        # rowCount and columnCount are those of the matrix that libSparse analysed. A
+        # transpose is marked in one of two places: a QR of a transposed or adjoint view
+        # marks it in the attributes of its symbolic factorization, and an LU of one, like
+        # a solve with transpose(f), in the attributes of the factorization. As of macOS
+        # 26.6, libSparse solves with the transpose of the analysed matrix when exactly one
+        # of the two is marked, so the system's rows and columns are then swapped.
+        if xor((arg1.symbolicFactorization.attributes & ATT_TRANSPOSE) != 0,
+               (arg1.attributes & ATT_TRANSPOSE) != 0)
+            nrows, ncols = ncols, nrows
+        end
         # libSparse reads the RHS and writes the solution into the same buffer,
         # which must therefore hold at least max(rows, cols) elements. Validate
         # before the ccall so an undersized buffer can't be written out of bounds.
@@ -929,15 +939,28 @@ end
 # AASparseMatrix
 # ============================================================
 
-@doc """Matrix wrapper, containing the Apple sparse matrix struct
-and the pointed-to data. Construct from a `SparseMatrixCSC`.
+@doc """
+    AASparseMatrix(A::SparseMatrixCSC; copy_values = true)
 
-Multiplication (`*`) and multiply-add (`muladd!`) with both
-`Vector` and `Matrix` objects are working.
-`transpose` creates a new matrix structure with the opposite
-transpose flag, that references the same CSC data.
+Matrix wrapper, containing the Apple sparse matrix struct and the pointed-to data.
+Construct from a `SparseMatrixCSC`, stored as it is (both triangles), or from a
+`Symmetric` or `Hermitian` wrapper of one, stored as one triangle.
+Note `AASparseMatrix` is not an `AbstractMatrix` subtype.
+
+With `copy_values = false`, the values are those of `A`, shared rather than copied (the
+element type must then be one that libSparse supports): writing to `nonzeros(A)`
+changes the `AASparseMatrix`, and [`refactor!`](@ref)`(f)` refactorizes it in place.
+The indices are always converted to libSparse's. Nothing else is checked: the row
+indices must be sorted within each column, as SparseArrays keeps them. Only the values
+may change afterwards, not the sparsity pattern: adding or dropping entries (or
+`dropzeros!`, `resize!`) may move the values, which libSparse would still read where
+they were.
+
+Multiplication (`*`) and multiply-add (`muladd!`) work with both `Vector` and `Matrix`
+objects. `transpose` creates a new matrix structure
+with the opposite transpose flag, that references the same CSC data.
 """
-struct AASparseMatrix{T<:vTypes} <: AbstractMatrix{T}
+struct AASparseMatrix{T<:vTypes}
     matrix::SparseMatrix{T}
     _colptr::Vector{Clong}
     _rowval::Vector{Cint}
@@ -964,7 +987,7 @@ function AASparseMatrix(n::Int, m::Int,
 end
 
 function AASparseMatrix(sparseM::SparseMatrixCSC{T, <:Integer},
-                        attributes::att_type = ATT_ORDINARY) where T<:vTypes
+                        attributes::att_type = ATT_ORDINARY; copy_values::Bool = true) where T<:vTypes
     # NOTE: we deliberately do NOT auto-tag unit-triangular matrices. libSparse
     # treats ATT_UNIT_TRIANGULAR as an *implicit* unit diagonal, but we keep the
     # stored diagonal in the CSC data, so tagging it would double-count the
@@ -972,7 +995,7 @@ function AASparseMatrix(sparseM::SparseMatrixCSC{T, <:Integer},
     # correct for stored diagonals.
     c = Clong.(sparseM.colptr .+ -1)
     r = Cint.(sparseM.rowval .+ -1)
-    vals = copy(sparseM.nzval)
+    vals = copy_values ? copy(sparseM.nzval) : sparseM.nzval
     return AASparseMatrix(size(sparseM)..., c, r, vals, attributes)
 end
 
@@ -985,9 +1008,14 @@ _aa_eltype(::Type{T}) where {T<:Number} =
 
 # Any other numeric element type: convert the values, then wrap.
 function AASparseMatrix(sparseM::SparseMatrixCSC{Tv, Ti},
-                        attributes::att_type = ATT_ORDINARY) where {Tv<:Number, Ti<:Integer}
+                        attributes::att_type = ATT_ORDINARY; copy_values::Bool = true) where {Tv<:Number, Ti<:Integer}
+    copy_values || throw(ArgumentError(_no_sharing_message(Tv)))
     return AASparseMatrix(SparseMatrixCSC{_aa_eltype(Tv), Ti}(sparseM), attributes)
 end
+
+_no_sharing_message(Tv) =
+    "copy_values = false requires an element type that libSparse supports " *
+    "(Float32, Float64, ComplexF32, ComplexF64), not $Tv: the values must be converted"
 
 const _SymmetricCSC = Union{Symmetric{<:Number, <:SparseMatrixCSC}, Hermitian{<:Number, <:SparseMatrixCSC}}
 
@@ -1004,8 +1032,8 @@ place, without rebuilding the matrix. The sparsity pattern cannot change.
 SparseArrays.nonzeros(A::AASparseMatrix) = A._nzval
 
 """
-    AASparseMatrix(S::Symmetric{<:Number, <:SparseMatrixCSC})
-    AASparseMatrix(H::Hermitian{<:Number, <:SparseMatrixCSC})
+    AASparseMatrix(S::Symmetric{<:Number, <:SparseMatrixCSC}; copy_values = true)
+    AASparseMatrix(H::Hermitian{<:Number, <:SparseMatrixCSC}; copy_values = true)
 
 Wrap a symmetric (or Hermitian) matrix given by one triangle. Only the triangle that
 `S` refers to (`:L` or `:U`) is stored, with the symmetric (Hermitian) attributes,
@@ -1016,15 +1044,30 @@ part of a Hermitian matrix's diagonal. A real `Hermitian` matrix is symmetric.
 This is how to get symmetric storage, which Cholesky and LDLᵀ factorizations need:
 `AASparseMatrix(::SparseMatrixCSC)` stores the matrix as it is. The matrix is not
 tested for symmetry, so the lower triangle of a symmetric matrix can be wrapped as is.
+
+With `copy_values = false`, the values are those of the parent, shared rather than copied
+(the element type must then be one that libSparse supports). Writing to `nonzeros` of
+the parent then changes the `AASparseMatrix`, and [`refactor!`](@ref)`(f)`
+refactorizes it in place. The indices are always converted to libSparse's. Nothing
+else is checked: the parent must hold only the triangle that `S` refers to (as
+`tril(A)` or `triu(A)` does), with row indices sorted within each column, and a real
+diagonal if `S` is a complex `Hermitian`. Only the values may change afterwards, not the
+sparsity pattern: adding or dropping entries (or `dropzeros!`, `resize!`) may move the
+values, which libSparse would still read where they were.
 """
-function AASparseMatrix(S::_SymmetricCSC)
+function AASparseMatrix(S::_SymmetricCSC; copy_values::Bool = true)
     P = parent(S)
     Tv = _aa_eltype(eltype(P))
-    # the stored triangle, copied once into the libSparse element and index types
-    stored = S.uplo == 'L' ? tril(P) : triu(P)
-    vals = eltype(stored) === Tv ? nonzeros(stored) : Vector{Tv}(nonzeros(stored))
     hermitian = S isa Hermitian && Tv <: Complex
-    if hermitian
+    if copy_values
+        # the stored triangle, copied once into the libSparse element and index types
+        stored = S.uplo == 'L' ? tril(P) : triu(P)
+        vals = eltype(stored) === Tv ? nonzeros(stored) : Vector{Tv}(nonzeros(stored))
+    else
+        eltype(P) === Tv || throw(ArgumentError(_no_sharing_message(eltype(P))))
+        stored, vals = P, nonzeros(P)
+    end
+    if hermitian && copy_values
         # as in `Hermitian`, the diagonal of a Hermitian matrix is real
         for j in 1:size(stored, 2), k in nzrange(stored, j)
             rowvals(stored)[k] == j && (vals[k] = real(vals[k]))
@@ -1113,6 +1156,12 @@ function Base.size(M::AASparseMatrix)
     return (M.matrix.structure.attributes & ATT_TRANSPOSE) != 0 ?
         (ncol, nrow) : (nrow, ncol)
 end
+Base.size(M::AASparseMatrix, d::Integer) = d <= 2 ? size(M)[d] : 1
+Base.eltype(::Type{AASparseMatrix{T}}) where T = T
+Base.checkbounds(::Type{Bool}, M::AASparseMatrix, i::Integer, j::Integer) =
+    1 <= i <= size(M, 1) && 1 <= j <= size(M, 2)
+Base.checkbounds(M::AASparseMatrix, i::Integer, j::Integer) =
+    (checkbounds(Bool, M, i, j) || throw(BoundsError(M, (i, j))); nothing)
 
 LinearAlgebra.issymmetric(M::AASparseMatrix{T}) where T = (M.matrix.structure.attributes &
                                                 attr_mask(T)) == ATT_SYMMETRIC
@@ -1146,7 +1195,7 @@ function _csc_lookup(M::AASparseMatrix{T}, raw_i::Int, raw_j::Int) where T<:vTyp
 end
 
 function Base.getindex(M::AASparseMatrix{T}, i::Int, j::Int) where T<:vTypes
-    ((size(M)[1] >= i >= 1) && (size(M)[2] >= j >= 1)) || throw(BoundsError(M, (i, j)))
+    checkbounds(M, i, j)
     # (i,j) is the *logical* index; map back to the raw CSC layout.
     attrs = M.matrix.structure.attributes
     transposed = (attrs & ATT_TRANSPOSE) != 0
@@ -1266,16 +1315,26 @@ mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
     # serializes the solves of a QR factorization, which give wrong results when they run
     # concurrently (see `_solving`)
     const _solve_lock::ReentrantLock
+    # passed to libSparse's in-place refactorization, kept so that it allocates nothing
+    const _factorization_ref::Base.RefValue{SparseOpaqueFactorization{T}}
+    const _numeric_options_ref::Base.RefValue{SparseNumericFactorOptions}
+    # the 0-based order of `perm` that `_symbolic_options` points to, kept alive with it
+    _user_order::Vector{Cint}
+    # the scaling vector that `_numeric_options` points to, kept alive with it
+    _scaling::Union{Vector{Float32},Vector{Float64}}
+    # whether `_factorization`, if it failed, still holds its numeric factors (see `_release`)
+    _held::Bool
 end
 
 # returns an AAFactorization containing A and a dummy "yet-to-be-factored" factorization.
 function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
     obj = AAFactorization(A, SparseOpaqueFactorization(T),
                           SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T), UInt8[],
-                          ReentrantLock())
+                          ReentrantLock(), Ref(SparseOpaqueFactorization(T)),
+                          Ref(SparseNumericFactorOptions(T)), Cint[], real(T)[], false)
     return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
-        _release(aa_fact._factorization)
+        _release(aa_fact._factorization, aa_fact._held)
     end
 end
 
@@ -1398,6 +1457,23 @@ for (T, suff, kind) in _REFACTOR_KINDS
     end
 end
 
+# `_sparse_refactor!` for the refactor family `family`, known only at run time, with a
+# constant `Val` in each branch
+function _refactor_in_place!(fact::Base.RefValue{SparseOpaqueFactorization{T}},
+                             matrix::SparseMatrix{T},
+                             nfopts::Base.RefValue{SparseNumericFactorOptions},
+                             family::Symbol, workspace::Vector{UInt8}) where T<:vTypes
+    if family === :LU
+        return _sparse_refactor!(fact, matrix, nfopts, Val(:LU), workspace)
+    elseif family === :QR
+        return _sparse_refactor!(fact, matrix, nfopts, Val(:QR), workspace)
+    elseif T <: Complex && family === :Hermitian
+        return _sparse_refactor!(fact, matrix, nfopts, Val(:Hermitian), workspace)
+    else
+        return _sparse_refactor!(fact, matrix, nfopts, Val(:Symmetric), workspace)
+    end
+end
+
 # Views of a complex matrix that libSparse factors without the conjugation they need, so
 # that it solves with the conjugate of the matrix: the LU factorizations read every view
 # as the transpose, QR and CholeskyAtA of ordinary storage read every view as the
@@ -1415,6 +1491,24 @@ function _check_view(kind::SparseFactorization_t, A::AASparseMatrix{T}) where T
         "libSparse factors the $view of this complex matrix without its conjugation, and " *
         "would solve with the conjugate matrix; factor SparseMatrixCSC($view(A)) instead"))
     return
+end
+
+# The symbolic options that order the matrix by `perm`: libSparse's SparseOrderUser reads
+# the 0-based position of each row and column, the inverse of the pivot order.
+function _symbolic_options_with_perm!(f::AAFactorization, s::SparseSymbolicFactorOptions,
+                                      kind::SparseFactorization_t, order, perm)
+    order === nothing || throw(ArgumentError(
+        "pass either order or perm: perm replaces the fill-reducing ordering"))
+    kind in _SYMMETRIC_KINDS || throw(ArgumentError(
+        "perm applies to the Cholesky and LDLᵀ factorizations, not $kind"))
+    perm isa AbstractVector{<:Integer} || throw(ArgumentError(
+        "perm must be a vector of integers, got $(typeof(perm))"))
+    n = size(f.matrixObj, 1)
+    length(perm) == n && isperm(perm) || throw(ArgumentError(
+        "perm must be a permutation of 1:$n"))
+    f._user_order = Cint.(invperm(perm) .- 1)
+    return SparseSymbolicFactorOptions(s.control, SparseOrderUser, pointer(f._user_order),
+        s.ignoreRowsAndColumns, s.malloc, s.free, s.reportError)
 end
 
 # SparseOrderCOLAMD orders the columns of AᵀA: libSparse crashes with it for every kind
@@ -1442,11 +1536,34 @@ function _check_scaling(kind::SparseFactorization_t, A::AASparseMatrix, scaling)
     return
 end
 
-# Release a numeric factorization. libSparse's SparseCleanup releases only an Ok one: a
-# failed factorization may hold numeric factors that libSparse cannot release (releasing
-# it as if Ok aborts in some cases), so it is left as libSparse returned it.
-function _release(fact::SparseOpaqueFactorization)
-    fact.status == SparseStatusOk && SparseCleanup(fact)
+# A scaling vector: n entries for the Cholesky and LDLᵀ factorizations, the scaling of the
+# rows and columns, and m + n for LU, of the rows then of the columns. QR and CholeskyAtA
+# ignore it.
+function _check_scaling_vector(kind::SparseFactorization_t, A::AASparseMatrix,
+                               options::SparseNumericFactorOptions, scaling::Vector)
+    options.scaling == C_NULL && return
+    m, n = size(A)
+    len = kind in _SYMMETRIC_KINDS ? n : _refactor_family(kind) == :LU ? m + n :
+        throw(ArgumentError("$kind does not scale the matrix, so it takes no scaling vector"))
+    length(scaling) == len || throw(DimensionMismatch(
+        "the scaling vector of $kind for a $m×$n matrix has $len entries, got $(length(scaling))"))
+    return
+end
+
+# Release a numeric factorization. As of macOS 26.6, libSparse's SparseCleanup releases
+# only one whose status is Ok, but a failed factorization may still hold its numeric
+# factors: one from a new factorization of a matrix, or from an in-place refactorization,
+# does (`held`), and is released as if Ok; one from a numeric factorization on an existing
+# symbolic factorization does not, since libSparse has already freed them, and releasing
+# it would free them twice.
+function _release(fact::SparseOpaqueFactorization{T}, held::Bool = false) where T<:vTypes
+    if fact.status == SparseStatusOk
+        SparseCleanup(fact)
+    elseif held && _has_numeric(fact)
+        SparseCleanup(SparseOpaqueFactorization{T}(SparseStatusOk, fact.attributes,
+            fact.symbolicFactorization, fact.userFactorStorage, fact.numericFactorization,
+            fact.solveWorkspaceRequiredStatic, fact.solveWorkspaceRequiredPerRHS))
+    end
     return
 end
 
@@ -1497,16 +1614,27 @@ function _symbolic_options_with(f::AAFactorization, order)
         s.ignoreRowsAndColumns, s.malloc, s.free, s.reportError)
 end
 
-function _numeric_options_with(f::AAFactorization, scaling, pivot_tolerance, zero_tolerance)
+# The numeric options, and the scaling vector they point to: a vector given as `scaling` is
+# copied (a new one, so that the stored options keep theirs until libSparse accepts it).
+function _numeric_options_with(f::AAFactorization{T}, scaling, pivot_tolerance,
+                               zero_tolerance) where T
     n = f._numeric_options
     pivot_tolerance === nothing || 0 <= pivot_tolerance <= 0.5 || throw(ArgumentError(
         "pivot_tolerance must be in [0, 0.5] (libSparse clamps it to that range), got $pivot_tolerance"))
     zero_tolerance === nothing || 0 <= zero_tolerance < Inf || throw(ArgumentError(
         "zero_tolerance must be finite and nonnegative, got $zero_tolerance"))
-    return SparseNumericFactorOptions(n.control,
-        something(scaling, n.scalingMethod), n.scaling,
+    method, vector = _scaling_with(f, scaling)
+    options = SparseNumericFactorOptions(n.control, method,
+        vector === f._scaling ? n.scaling : isempty(vector) ? C_NULL : Ptr{Cvoid}(pointer(vector)),
         Float64(something(pivot_tolerance, n.pivotTolerance)),
         Float64(something(zero_tolerance, n.zeroTolerance)))
+    return options, vector
+end
+_scaling_with(f::AAFactorization, ::Nothing) = (f._numeric_options.scalingMethod, f._scaling)
+_scaling_with(f::AAFactorization{T}, scaling::SparseScaling_t) where T = (scaling, real(T)[])
+function _scaling_with(f::AAFactorization{T}, scaling::AbstractVector{<:Real}) where T
+    isempty(scaling) && throw(ArgumentError("the scaling vector is empty"))
+    return SparseScalingUser, Vector{real(T)}(scaling)
 end
 
 const _OPTIONS_DOC = """
@@ -1515,11 +1643,18 @@ const _OPTIONS_DOC = """
   - `order::SparseOrder_t`: fill-reducing ordering (`SparseOrderDefault`,
     `SparseOrderAMD`, `SparseOrderMetis`, and for QR and CholeskyAtA only,
     `SparseOrderCOLAMD`).
-  - `scaling::SparseScaling_t`: matrix scaling (`SparseScalingDefault`,
-    `SparseScalingUser` without a scaling vector, i.e. no scaling,
-    `SparseScalingEquilibriationInf`, and on macOS 26+
-    `SparseScalingHungarianScalingOnly` and, for LU only,
-    `SparseScalingHungarianScalingAndOrdering`, which [`refactor!`](@ref) cannot reuse).
+  - `perm`: the pivot order of a Cholesky or LDLᵀ factorization, in place of
+    `order`, as for CHOLMOD's `cholesky(A; perm)`: a permutation of `1:n`; row and
+    column `perm[i]` of `A` are pivoted `i`-th. [`factor`](@ref) and `factor!` only.
+  - `scaling`: matrix scaling, a `SparseScaling_t` (`SparseScalingDefault`,
+    `SparseScalingUser`, i.e. no scaling, `SparseScalingEquilibriationInf`, and on
+    macOS 26+ `SparseScalingHungarianScalingOnly` and, for LU only,
+    `SparseScalingHungarianScalingAndOrdering`, which [`refactor!`](@ref) cannot
+    reuse), or a vector of real scaling factors (`SparseScalingUser` with them): `n`
+    for Cholesky and LDLᵀ, of the rows and columns, and `m + n` for LU, of the rows
+    then of the columns; another length throws a `DimensionMismatch`. QR and
+    CholeskyAtA do not scale the matrix, so a vector throws an `ArgumentError` there,
+    as does an empty one. The vector is copied.
   - `pivot_tolerance`: relative pivot threshold of the pivoting factorizations
     (TPP, SPP), in `[0, 0.5]`; libSparse's default is `0.1` for `Float32` and
     `0.01` for `Float64`.
@@ -1591,10 +1726,10 @@ $(_OPTIONS_DOC)
 """
 function factor!(aa_fact::AAFactorization{T},
             kind::SparseFactorization_t = SparseFactorizationTBD;
-            order = nothing, scaling = nothing, pivot_tolerance = nothing,
+            order = nothing, perm = nothing, scaling = nothing, pivot_tolerance = nothing,
             zero_tolerance = nothing, check::Bool = true) where T<:vTypes
     if aa_fact._factorization.status != SparseYetToBeFactored
-        all(isnothing, (order, scaling, pivot_tolerance, zero_tolerance)) || throw(ArgumentError(
+        all(isnothing, (order, perm, scaling, pivot_tolerance, zero_tolerance)) || throw(ArgumentError(
             "factor! does not recompute an existing factorization, so its options would " *
             "not apply; pass the numeric options to refactor! instead"))
         # a factorization kept after a failure (check = false) is not recomputed either;
@@ -1603,7 +1738,8 @@ function factor!(aa_fact::AAFactorization{T},
     end
     if aa_fact._factorization.status == SparseYetToBeFactored
         sfopts = _symbolic_options_with(aa_fact, order)
-        nfopts = _numeric_options_with(aa_fact, scaling, pivot_tolerance, zero_tolerance)
+        nfopts, scaling_vector = _numeric_options_with(aa_fact, scaling, pivot_tolerance,
+                                                       zero_tolerance)
         if kind == SparseFactorizationTBD
             # Cholesky for Hermitian (incl. real symmetric); LU for square
             # non-Hermitian (macOS 15.5+); QR otherwise.
@@ -1621,22 +1757,28 @@ function factor!(aa_fact::AAFactorization{T},
         kind in _SYMMETRIC_KINDS && LinearAlgebra.checksquare(aa_fact.matrixObj)
         _check_storage(kind, aa_fact.matrixObj)
         _check_scaling(kind, aa_fact.matrixObj, nfopts.scalingMethod)
+        _check_scaling_vector(kind, aa_fact.matrixObj, nfopts, scaling_vector)
         _check_view(kind, aa_fact.matrixObj)
         _check_order(kind, sfopts.orderMethod)
+        if perm !== nothing
+            sfopts = _symbolic_options_with_perm!(aa_fact, sfopts, kind, order, perm)
+        end
         # matrixObj.matrix holds raw pointers into the CSC buffers; keep the
         # owning wrapper alive across the factorization call.
-        fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact.matrixObj.matrix, sfopts, nfopts)
+        fact = GC.@preserve aa_fact scaling_vector SparseFactor(kind, aa_fact.matrixObj.matrix,
+                                                                sfopts, nfopts)
         message = _take_reported_error()
         if fact.status == SparseStatusOk || (!check && _numerical_failure(fact))
             # with check = false, a failed factorization is kept; its symbolic
             # factorization, if any, stays valid for refactor!
             aa_fact._symbolic_options, aa_fact._numeric_options = sfopts, nfopts
+            aa_fact._scaling = scaling_vector
             aa_fact._factorization = fact
+            aa_fact._held = true
         else
             # Leave the yet-to-be-factored placeholder in place, so that a later
-            # factor! retries instead of reusing a broken factorization. (_release
-            # frees only a successful factorization; see `_release`.)
-            _release(fact)
+            # factor! retries instead of reusing a broken factorization.
+            _release(fact, true)
             _libsparse_throw(fact.status, "factor", kind, message)
         end
     end
@@ -1669,6 +1811,34 @@ LDLᵀ and LU factorizations succeed on singular matrices, so `issuccess` is `tr
 for them; for LDLᵀ, [`inertia`](@ref) counts the zero pivots.
 """
 LinearAlgebra.issuccess(f::AAFactorization) = f._factorization.status == SparseStatusOk
+
+"""
+    is_factored(f::AAFactorization) -> Bool
+
+Whether `f` has been factorized, with [`factor!`](@ref) or a solve: then
+[`refactor!`](@ref) recomputes it, and `factor!` leaves it as is. A factorization that
+failed with `check = false` is factorized too;
+[`issuccess`](@ref LinearAlgebra.issuccess(::AAFactorization)) tells whether it
+succeeded. `refactor!` cannot recompute one that failed on a structurally singular
+matrix, which has no symbolic factorization to reuse.
+"""
+is_factored(f::AAFactorization) = f._factorization.status != SparseYetToBeFactored
+
+"""
+    has_inertia(kind) -> Bool
+
+Whether a factorization of kind `kind` (a `SparseFactorization_t`, or a `Symbol` as
+[`factor`](@ref) takes) tells the inertia of the factored matrix through
+[`inertia`](@ref): Cholesky (once it succeeds, the matrix is positive definite), and
+LDLᵀ with threshold partial pivoting (`SparseFactorizationLDLTTPP`, which `:ldlt` and
+`SparseFactorizationLDLT` resolve to). It depends on the kind only, so it can be asked
+before factorizing; `:auto` gives `false`, since its kind depends on the matrix.
+`inertia` still throws for a factorization that failed, and for a complex symmetric (not
+Hermitian) matrix, which has no inertia.
+"""
+has_inertia(kind::SparseFactorization_t) =
+    kind in (SparseFactorizationCholesky, SparseFactorizationLDLT, SparseFactorizationLDLTTPP)
+has_inertia(kind::Symbol) = has_inertia(_factor_kind(kind))
 
 # Throw the exception for a libSparse status. SparseStatusOk is a no-op, so callers can
 # write `_libsparse_throw(result.status, ...)` after every libSparse call. `kind` is the
@@ -1721,50 +1891,55 @@ function _check_solve_dims(f::AAFactorization, b, x = nothing)
     return rows, cols
 end
 
-# Call `solve(factorization, args...)`, a libSparse solve with the factorization of `f`,
-# with `f` kept alive: the factorization is passed by value, and the finalizer of `f`
-# releases it. For QR, hold the lock of `f`: concurrent solves with one QR factorization
-# give wrong results.
-function _solving(solve::F, f::AAFactorization, args::Vararg{Any,N}) where {F,N}
+# Call `solve(fact, args...)`, a libSparse solve with `fact`, the factorization of `f` or
+# its transpose (see `_transposed`), with `f` kept alive: the factorization is passed by
+# value, and the finalizer of `f` releases it. For QR, hold the lock of `f`: concurrent
+# solves with one QR factorization give wrong results.
+function _solving(solve::F, f::AAFactorization{T}, fact::SparseOpaqueFactorization{T},
+                  args::Vararg{Any,N}) where {F,T,N}
     GC.@preserve f begin
         if _kind(f) == SparseFactorizationQR
             # lock and unlock rather than a closure, which would allocate on every solve
             lock(f._solve_lock)
             try
-                solve(f._factorization, args...)
+                solve(fact, args...)
             finally
                 unlock(f._solve_lock)
             end
         else
-            solve(f._factorization, args...)
+            solve(fact, args...)
         end
     end
     return nothing
 end
 
-# libSparse's LU factorizations of a transpose or an adjoint give wrong solutions for
-# several right-hand sides at once, and right ones for one at a time
-_by_column(f::AAFactorization, B::AbstractVecOrMat) =
-    size(B, 2) > 1 && _refactor_family(_kind(f)) == :LU && _view(f.matrixObj) !== :none
+# As of macOS 26.6, libSparse's LU factorizations of a transpose or an adjoint, and their
+# transposes, give wrong solutions for several right-hand sides at once, and right ones
+# for one at a time
+_by_column(f::AAFactorization, fact::SparseOpaqueFactorization, B::AbstractVecOrMat) =
+    size(B, 2) > 1 && _refactor_family(_kind(f)) == :LU && (fact.attributes & ATT_TRANSPOSE) != 0
 
-# x = A \ b, and in place, with the computed factorization `f` of A
-function _solve!(f::AAFactorization{T}, b::StridedVecOrMat{T}, x::StridedVecOrMat{T}) where T
-    if _by_column(f, b)
+# x = A \ b, and in place, with the computed factorization `f` of A, or with `fact`, the
+# factorization of its transpose or adjoint
+function _solve!(f::AAFactorization{T}, b::StridedVecOrMat{T}, x::StridedVecOrMat{T},
+                 fact::SparseOpaqueFactorization{T} = f._factorization) where T
+    if _by_column(f, fact, b)
         for j in axes(b, 2)
-            _solve!(f, view(b, :, j), view(x, :, j))
+            _solve!(f, view(b, :, j), view(x, :, j), fact)
         end
     else
-        _solving(SparseSolve, f, b, x)
+        _solving(SparseSolve, f, fact, b, x)
     end
     return x
 end
-function _solve!(f::AAFactorization{T}, xb::StridedVecOrMat{T}) where T
-    if _by_column(f, xb)
+function _solve!(f::AAFactorization{T}, xb::StridedVecOrMat{T},
+                 fact::SparseOpaqueFactorization{T} = f._factorization) where T
+    if _by_column(f, fact, xb)
         for j in axes(xb, 2)
-            _solve!(f, view(xb, :, j))
+            _solve!(f, view(xb, :, j), fact)
         end
     else
-        _solving(SparseSolve, f, xb)
+        _solving(SparseSolve, f, fact, xb)
     end
     return xb
 end
@@ -1779,6 +1954,9 @@ Equivalent to `f \\ b`.
 For a rectangular `A`, `x` is the least-squares solution (QR, for a tall `A`) or the
 minimum-norm solution (QR, for a wide `A`). A CholeskyAtA factorization solves
 `AᵀA x = b` (`AᴴA x = b` for complex `A`), so `b` has as many rows as `A` has columns.
+
+`transpose(f) \\ b` and `f' \\ b` (and `ldiv!` with them) solve `Aᵀx = b` and
+`Aᴴx = b` with the same factorization.
 """
 function solve(aa_fact::AAFactorization{T}, b::StridedVecOrMat{T}) where T<:vTypes
     _check_solve_dims(aa_fact, b)
@@ -1805,6 +1983,8 @@ function solve!(aa_fact::AAFactorization{T}, xb::StridedVecOrMat{T}) where T<:vT
     xb isa StridedMatrix && m != n && throw(ArgumentError(
         "an in-place solve with a rectangular factorization needs a vector: a matrix " *
         "cannot hold both the right-hand side and the solution"))
+    # (a rectangular system takes a vector of max(m, n) elements, which the solve checks)
+    m == n && _check_solve_dims(aa_fact, xb)
     return _solve!(aa_fact, xb) # written in imitation of KLU.jl, which also returns
 end
 
@@ -1818,6 +1998,103 @@ function LinearAlgebra.ldiv!(x::StridedVecOrMat{T},
     factor!(aa_fact)
     _check_solve_dims(aa_fact, b, x)
     return _solve!(aa_fact, b, x)
+end
+
+"""
+    size(f::AAFactorization)
+
+The size of the system that `f` solves: that of its matrix `A`, or of `AᵀA` (`AᴴA`) for
+a CholeskyAtA factorization.
+"""
+Base.size(f::AAFactorization) = _solve_dims(f)
+Base.size(f::AAFactorization, d::Integer) = d <= 2 ? size(f)[d] : 1
+
+# ============================================================
+# Solves with the transpose and the adjoint (transpose(f) \ b, f' \ b)
+# ============================================================
+
+const _AATransposed{T} = Union{LinearAlgebra.TransposeFactorization{T,<:AAFactorization{T}},
+                               LinearAlgebra.AdjointFactorization{T,<:AAFactorization{T}}}
+
+# The factorization that solves with the transpose or the adjoint (`adjoint`) of the
+# matrix of `f`, and whether to solve with its conjugate instead, since conj(M) x = b
+# where M conj(x) = conj(b). libSparse marks the transpose and the adjoint in the
+# attributes of a factorization, but as of macOS 26.6 reads them by kind: LU reads either as the
+# transpose, and a complex QR either as the adjoint; Cholesky and LDLᵀ ignore them, and
+# CholeskyAtA gives wrong solutions with them. Each solve is one of those the kind
+# reads, or the conjugate of one.
+function _transposed(f::AAFactorization{T}, adjoint::Bool) where T
+    fact = f._factorization
+    kind = _kind(f)
+    if kind in _SYMMETRIC_KINDS || kind == SparseFactorizationCholeskyAtA
+        # the transpose of a Hermitian matrix is its conjugate, and the adjoint of a
+        # complex symmetric one; libSparse solves with the matrix itself
+        hermitian = kind == SparseFactorizationCholeskyAtA || ishermitian(f.matrixObj)
+        return fact, T <: Complex && hermitian != adjoint
+    end
+    # the view that libSparse solves with now: the matrix it factored (an LU of a view
+    # marks the view), transposed, and conjugated
+    att = fact.attributes
+    t = (att & ATT_TRANSPOSE) != 0
+    c = T <: Complex && t && (att & ATT_CONJUGATE_TRANSPOSE) != 0
+    # transposed, and for the adjoint conjugated
+    t, c = !t, T <: Complex && xor(c, adjoint)
+    # a complex QR marks the adjoint; the others the transpose
+    adjoint_mark = T <: Complex && kind == SparseFactorizationQR
+    mark = !t ? att_type(0) : adjoint_mark ? ATT_TRANSPOSE | ATT_CONJUGATE_TRANSPOSE : ATT_TRANSPOSE
+    marked = SparseOpaqueFactorization{T}(fact.status,
+        (att & ~(ATT_TRANSPOSE | ATT_CONJUGATE_TRANSPOSE)) | mark, fact.symbolicFactorization,
+        fact.userFactorStorage, fact.numericFactorization, fact.solveWorkspaceRequiredStatic,
+        fact.solveWorkspaceRequiredPerRHS)
+    return marked, t && adjoint_mark ? !c : c
+end
+
+# the transposed system: its right-hand side has as many rows as the solution of `f`
+function _check_transposed_dims(F::_AATransposed, b, x = nothing)
+    cols, rows = _solve_dims(parent(F))
+    size(b, 1) == rows || throw(DimensionMismatch(
+        "the right-hand side has $(size(b, 1)) rows; the factorization needs $rows"))
+    x === nothing || size(x, 1) == cols || throw(DimensionMismatch(
+        "the solution has $(size(x, 1)) rows; the factorization gives $cols"))
+    return rows, cols
+end
+
+function LinearAlgebra.ldiv!(x::StridedVecOrMat{T}, F::_AATransposed{T},
+                             b::StridedVecOrMat{T}) where T<:vTypes
+    f = parent(F)
+    _check_transposed_dims(F, b, x)
+    factor!(f)
+    _check_transposed_dims(F, b, x)   # the kind is known now
+    fact, conjugate = _transposed(f, F isa LinearAlgebra.AdjointFactorization)
+    conjugate || return _solve!(f, b, x, fact)
+    _solve!(f, conj(b), x, fact)
+    return conj!(x)
+end
+
+function LinearAlgebra.ldiv!(F::_AATransposed{T}, xb::StridedVecOrMat{T}) where T<:vTypes
+    f = parent(F)
+    factor!(f)
+    m, n = size(f.matrixObj)
+    xb isa StridedMatrix && m != n && throw(ArgumentError(
+        "an in-place solve with a rectangular factorization needs a vector: a matrix " *
+        "cannot hold both the right-hand side and the solution"))
+    m == n && _check_transposed_dims(F, xb)
+    fact, conjugate = _transposed(f, F isa LinearAlgebra.AdjointFactorization)
+    conjugate && conj!(xb)
+    try
+        _solve!(f, xb, fact)
+    finally
+        # conjugates the solution back, or the right-hand side if the solve threw
+        conjugate && conj!(xb)
+    end
+    return xb
+end
+
+function Base.:(\)(F::_AATransposed{T}, b::StridedVecOrMat{T}) where T<:vTypes
+    _check_transposed_dims(F, b)
+    factor!(parent(F))
+    _, cols = _check_transposed_dims(F, b)
+    return ldiv!(Array{T}(undef, cols, size(b)[2:end]...), F, b)
 end
 
 # ============================================================
@@ -1880,8 +2157,9 @@ The factorization object `f` is mutated in place and returned. After
 """
 function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
                    scaling = nothing, pivot_tolerance = nothing,
-                   zero_tolerance = nothing, order = nothing, check::Bool = true) where T<:vTypes
-    order === nothing || throw(ArgumentError(
+                   zero_tolerance = nothing, order = nothing, perm = nothing,
+                   check::Bool = true) where T<:vTypes
+    order === nothing && perm === nothing || throw(ArgumentError(
         "refactor! cannot change the ordering, which belongs to the symbolic " *
         "factorization; build a new factorization with factor instead"))
     scaling == SparseScalingHungarianScalingAndOrdering && throw(ArgumentError(
@@ -1916,8 +2194,11 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     # Hermitian matrix keeps its own.
     family = _refactor_family(aa_fact._factorization.symbolicFactorization.type)
     family == :Symmetric && T <: Complex && ishermitian(A) && (family = :Hermitian)
-    new_options = _numeric_options_with(aa_fact, scaling, pivot_tolerance, zero_tolerance)
+    new_options, scaling_vector = _numeric_options_with(aa_fact, scaling, pivot_tolerance,
+                                                        zero_tolerance)
     _check_scaling(aa_fact._factorization.symbolicFactorization.type, A, new_options.scalingMethod)
+    _check_scaling_vector(aa_fact._factorization.symbolicFactorization.type, A, new_options,
+                          scaling_vector)
     # The stored options are those libSparse applied to the current numeric factors
     # (they are stored only once applied), which its in-place refactorization keeps.
     # After a failed numeric factorization, libSparse's record of the options is not
@@ -1927,12 +2208,16 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     if issuccess(aa_fact) &&
             (new_options.scalingMethod, new_options.pivotTolerance, new_options.zeroTolerance) ==
             (stored.scalingMethod, stored.pivotTolerance, stored.zeroTolerance)
-        nfopts = Ref(new_options)
-        factref = Ref(aa_fact._factorization)
-        GC.@preserve A begin
-            _sparse_refactor!(factref, A.matrix, nfopts, Val(family), aa_fact._workspace)
+        nfopts = aa_fact._numeric_options_ref
+        nfopts[] = new_options
+        factref = aa_fact._factorization_ref
+        factref[] = aa_fact._factorization
+        GC.@preserve A scaling_vector begin
+            _refactor_in_place!(factref, A.matrix, nfopts, family, aa_fact._workspace)
         end
         new_fact = factref[]
+        # updated in place: holds its numeric factors even if it failed
+        held = true
         message = _take_reported_error()
     else
         # libSparse applies this scaling only in a combined symbolic and numeric
@@ -1945,19 +2230,23 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
             "a failed factorization that uses SparseScalingHungarianScalingAndOrdering " *
             "cannot be refactorized; build a new factorization with factor"))
         old_fact = aa_fact._factorization
-        new_fact = GC.@preserve A SparseFactor(old_fact.symbolicFactorization, A.matrix,
-                                               new_options)
+        new_fact = GC.@preserve A scaling_vector SparseFactor(old_fact.symbolicFactorization,
+                                                              A.matrix, new_options)
         message = _take_reported_error()
         if !(new_fact.status == SparseStatusOk || _numerical_failure(new_fact))
             # an argument error: keep the current factorization
-            _release(new_fact)
+            _release(new_fact, false)
             _throw_failure(new_fact, "refactor", message)
         end
-        _release(old_fact)
+        _release(old_fact, aa_fact._held)
+        # a failure here has freed its numeric factors
+        held = new_fact.status == SparseStatusOk
     end
     aa_fact._numeric_options = new_options
+    aa_fact._scaling = scaling_vector
     # store the result even if it failed: libSparse has overwritten the numeric factors
     aa_fact._factorization = new_fact
+    aa_fact._held = held
     # Keep the new matrix alive: its CSC buffers now back the numeric factors'
     # input, and dropping the old wrapper avoids confusion about which values
     # the factorization reflects.
@@ -2067,6 +2356,34 @@ function SparseArrays.SparseMatrixCSC(A::AASparseMatrix{T}) where {T<:vTypes}
     end
     return out
 end
+
+# ============================================================
+# Display and conversion
+# ============================================================
+# AASparseMatrix is the storage libSparse factorizes, not an AbstractMatrix: anything
+# else goes through SparseMatrixCSC(M).
+
+function Base.show(io::IO, M::AASparseMatrix)
+    print(io, "AASparseMatrix(")
+    show(io, SparseMatrixCSC(M))
+    print(io, ")")
+end
+function Base.show(io::IO, ::MIME"text/plain", M::AASparseMatrix)
+    m, n = size(M)
+    print(io, m, "×", n, " ")
+    show(io, typeof(M))
+    println(io, ":")
+    Base.print_array(io, SparseMatrixCSC(M))
+end
+
+"""
+    Matrix(A::AASparseMatrix)
+    Array(A::AASparseMatrix)
+
+Copy an `AASparseMatrix` into a dense `Matrix`, as the logical matrix it represents.
+"""
+Base.Matrix(M::AASparseMatrix) = Matrix(SparseMatrixCSC(M))
+Base.Array(M::AASparseMatrix) = Matrix(M)
 
 # ============================================================
 # Factorization entry points on AASparseMatrix
@@ -2461,13 +2778,14 @@ function solve!(aa_fact::AAFactorization{T}, b::StridedVecOrMat{T},
     nrhs = b isa AbstractVector ? 1 : size(b, 2)
     _check_workspace(aa_fact, workspace, nrhs)
     # (a vector goes to libSparse as a one-column matrix)
-    if _by_column(aa_fact, b)
+    fact = aa_fact._factorization
+    if _by_column(aa_fact, fact, b)
         for j in 1:nrhs
             bj, xj = view(b, :, j:j), view(x, :, j:j)
-            _solving(_solve_ws!, aa_fact, bj, xj, workspace)
+            _solving(_solve_ws!, aa_fact, fact, bj, xj, workspace)
         end
     else
-        _solving(_solve_ws!, aa_fact, b, x, workspace)
+        _solving(_solve_ws!, aa_fact, fact, b, x, workspace)
     end
     return x
 end
@@ -2480,12 +2798,13 @@ function solve!(aa_fact::AAFactorization{T}, xb::StridedVecOrMat{T},
     _check_solve_dims(aa_fact, xb)
     nrhs = xb isa AbstractVector ? 1 : size(xb, 2)
     _check_workspace(aa_fact, workspace, nrhs)
-    if _by_column(aa_fact, xb)
+    fact = aa_fact._factorization
+    if _by_column(aa_fact, fact, xb)
         for j in 1:nrhs
-            _solving(_solve_ws!, aa_fact, view(xb, :, j:j), workspace)
+            _solving(_solve_ws!, aa_fact, fact, view(xb, :, j:j), workspace)
         end
     else
-        _solving(_solve_ws!, aa_fact, xb, workspace)
+        _solving(_solve_ws!, aa_fact, fact, xb, workspace)
     end
     return xb
 end
@@ -2771,6 +3090,7 @@ function update_partial_lu!(f::AAFactorization{T},
     message = _take_reported_error()
     # the numeric factors were updated in place, so f holds the result even if it failed
     f._factorization = newfac
+    f._held = true
     f.matrixObj = A_new
     # an argument error throws even with check = false
     (check || !_numerical_failure(newfac)) && _throw_failure(newfac, "update_partial_lu", message)
@@ -2810,15 +3130,17 @@ end
 """
     numeric_options(f::AAFactorization) -> SparseNumericFactorOptions
 
-Read back the numeric-factorization options (scaling method, pivot/zero
-tolerances) that libSparse recorded for the completed factorization `f`. `f`
-must already be factored. `Float32`/`Float64`/`ComplexF32`/`ComplexF64`.
+The numeric-factorization options (scaling method and vector, pivot and zero
+tolerances) of the factors that `f` holds, as given to [`factor`](@ref) or
+[`refactor!`](@ref). `f` must be factored successfully.
+`Float32`/`Float64`/`ComplexF32`/`ComplexF64`.
 """
 function numeric_options(f::AAFactorization{T}) where {T<:vTypes}
     f._factorization.status == SparseStatusOk || throw(ArgumentError(
         "numeric_options requires a successful factorization; call factor! first, or " *
         "refactor! after a failed one"))
-    return _numeric_options(f._factorization)
+    # libSparse's own record is not updated by an in-place refactorization
+    return f._numeric_options
 end
 
 """
@@ -2884,8 +3206,8 @@ are `LinearAlgebra`'s functions, and AppleAccelerate only adds methods to them f
 its own `AASparseMatrix`, never for `SparseMatrixCSC` (that would override
 SuiteSparse session-wide).
 
-The keyword `options` (`order`, `scaling`, `pivot_tolerance`, `zero_tolerance`, and
-`check`) are those of [`factor!`](@ref).
+The keyword `options` (`order`, `perm`, `scaling`, `pivot_tolerance`, `zero_tolerance`,
+and `check`) are those of [`factor!`](@ref).
 """
 function factor(A::AASparseMatrix, kind::Union{Symbol,SparseFactorization_t} = :auto; options...)
     f = AAFactorization(A)
@@ -2963,7 +3285,7 @@ end
 """
     inertia(f::AAFactorization) -> (positive = p, zero = z, negative = n)
 
-Number of positive, zero and negative pivots of a completed **LDLᵀ**
+Number of positive, zero and negative pivots of a completed **LDLᵀ** or Cholesky
 factorization — by Sylvester's law of inertia, the counts of positive, zero and
 negative eigenvalues of the symmetric/Hermitian matrix. Useful for checking
 definiteness or counting eigenvalues below a shift
@@ -2972,7 +3294,9 @@ definiteness or counting eigenvalues below a shift
 libSparse only reports inertia for the threshold-partial-pivoting variant,
 `SparseFactorizationLDLTTPP`. That is what the default `:ldlt` /
 `SparseFactorizationLDLT` resolves to; the `Unpivoted` and `SBK` variants throw an
-`ArgumentError`.
+`ArgumentError`. A successful Cholesky factorization has the inertia of a positive
+definite matrix, `(positive = n, zero = 0, negative = 0)`. [`has_inertia`](@ref) tells
+whether `inertia` applies.
 
 As Apple notes, pivots that are very close to zero make the computed inertia
 sensitive to the pivoting and zero tolerances.
@@ -2983,6 +3307,7 @@ function inertia(f::AAFactorization{T}) where {T<:vTypes}
         "inertia requires a successful factorization; call factor! first, or " *
         "refactor! after a failed one"))
     t = fac.symbolicFactorization.type
+    t == SparseFactorizationCholesky && return (positive = size(f.matrixObj, 1), zero = 0, negative = 0)
     # libSparse rejects every other kind through its reportError callback; check
     # the *resolved* type up front (default LDLT resolves to LDLTTPP).
     t == SparseFactorizationLDLTTPP || throw(ArgumentError(
@@ -2995,3 +3320,33 @@ function inertia(f::AAFactorization{T}) where {T<:vTypes}
     rc == 0 || error("SparseGetInertia failed with status $rc")
     return result
 end
+
+# ============================================================
+# deepcopy
+# ============================================================
+# These types hold raw pointers: into the arrays of the matrix, and to the factors and
+# preconditioners that libSparse allocates, released by finalizers. The default deepcopy
+# would copy the pointers as they are, so that the copy reads the original's memory,
+# which is freed with the original.
+
+# a matrix is copied onto its own arrays
+function Base.deepcopy_internal(A::AASparseMatrix{T}, dict::IdDict) where T<:vTypes
+    haskey(dict, A) && return dict[A]::AASparseMatrix{T}
+    st = A.matrix.structure
+    B = AASparseMatrix(Int(st.rowCount), Int(st.columnCount),
+                       Base.deepcopy_internal(A._colptr, dict),
+                       Base.deepcopy_internal(A._rowval, dict),
+                       Base.deepcopy_internal(A._nzval, dict), st.attributes)
+    dict[A] = B
+    return B
+end
+
+# what libSparse computed cannot be copied
+_no_copy_error(what, instead) = ArgumentError("a $what holds memory that libSparse allocated " *
+    "and cannot copy; $instead")
+Base.deepcopy_internal(::AAFactorization, ::IdDict) = throw(_no_copy_error("factorization",
+    "build a new one with factor(A), or refactor! an existing one with new values"))
+Base.deepcopy_internal(::AASubfactor, ::IdDict) = throw(_no_copy_error("subfactor",
+    "take one of a new factorization with subfactor"))
+Base.deepcopy_internal(::AAPreconditioner, ::IdDict) = throw(_no_copy_error("preconditioner",
+    "build a new one with AAPreconditioner"))

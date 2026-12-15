@@ -68,9 +68,9 @@ julia> rows = [1, 2, 3, 1]; cols = [1, 2, 3, 3]; vals = [10.0, 20.0, 30.0, 5.0];
 
 julia> B = AppleAccelerate.AASparseMatrix(rows, cols, vals, 3, 3)
 3×3 AppleAccelerate.AASparseMatrix{Float64}:
- 10.0   0.0   5.0
-  0.0  20.0   0.0
-  0.0   0.0  30.0
+ 10.0    ⋅    5.0
+   ⋅   20.0    ⋅
+   ⋅     ⋅   30.0
 
 julia> SparseMatrixCSC(B) == sparse(rows, cols, vals, 3, 3)
 true
@@ -150,6 +150,14 @@ nothing # hide
 | `istriu(A)` | Check if upper triangular |
 | `istril(A)` | Check if lower triangular |
 | `A[i, j]` | Element access |
+| `nonzeros(A)` | The stored values (no copy) |
+| `SparseMatrixCSC(A)` | The matrix as a `SparseMatrixCSC` (copies) |
+| `Matrix(A)`, `Array(A)` | The matrix as a dense `Matrix` (copies) |
+
+An `AASparseMatrix` is the storage that libSparse factorizes, not an `AbstractMatrix`.
+Besides the functions above, it supports products (`*`, `mul!`, `muladd!`),
+`transpose` and `adjoint`. For anything else (comparisons,
+slices, arithmetic, reductions), convert it with `SparseMatrixCSC(A)` or `Matrix(A)`.
 
 ## Complex-valued matrices
 
@@ -228,8 +236,12 @@ nothing # hide
 | `f \ b` | Equivalent to `solve(f, b)` |
 | `ldiv!(f, xb)` | Equivalent to `solve!(f, xb)` |
 | `ldiv!(x, f, b)` | Solve `Ax = b`, store result in `x` |
+| `transpose(f) \ b`, `f' \ b` | Solve `Aᵀx = b` or `Aᴴx = b` with the factorization of `A`; also `ldiv!` |
+| `size(f)` | The size of the system `f` solves: `A`'s, or `AᵀA`'s for CholeskyAtA |
 | `factor!(f)` | Explicitly compute the factorization |
 | `factor!(f, type)` | Compute factorization with specific type |
+| `is_factored(f)` | Whether `f` has been factorized |
+| `has_inertia(kind)` | Whether [`inertia`](@ref AppleAccelerate.inertia) applies to a factorization of that kind |
 | `factorize(A::AASparseMatrix)` | Create an `AAFactorization` from a sparse matrix |
 
 ### Factorization options
@@ -240,7 +252,8 @@ nothing # hide
 | Keyword | Values |
 |---------|--------|
 | `order` | `SparseOrderDefault`, `SparseOrderAMD`, `SparseOrderMetis`, `SparseOrderCOLAMD` |
-| `scaling` | `SparseScalingDefault`, `SparseScalingUser` (no scaling, without a scaling vector), `SparseScalingEquilibriationInf`; on macOS 26+, `SparseScalingHungarianScalingOnly` and, for LU, `SparseScalingHungarianScalingAndOrdering` |
+| `perm` | the pivot order of a Cholesky or LDLᵀ factorization, a permutation of `1:n`, in place of `order` (`factor` and `factor!` only) |
+| `scaling` | `SparseScalingDefault`, `SparseScalingUser` (no scaling), `SparseScalingEquilibriationInf`; on macOS 26+, `SparseScalingHungarianScalingOnly` and, for LU, `SparseScalingHungarianScalingAndOrdering`; or a vector of real scaling factors (`n` for Cholesky and LDLᵀ, `m + n` for LU) |
 | `pivot_tolerance` | relative pivot threshold, in `[0, 0.5]` (default `0.1` for `Float32`, `0.01` for `Float64`) |
 | `zero_tolerance` | pivots smaller in absolute value are zero (default `eps(real(T)) * 1e-4`) |
 
@@ -440,6 +453,18 @@ solve!(f, b, x, ws)
 nothing # hide
 ```
 
+## Threads
+
+libSparse is multithreaded: factorizations and products run on several cores by
+default, so results may differ in the last bits from one run to the next, as Apple
+[documents](https://developer.apple.com/documentation/accelerate/sparse-solvers-library).
+As of macOS 26.6, neither `BLAS.set_num_threads` nor
+[`set_num_threads`](@ref AppleAccelerate.set_num_threads) changes this. The environment variable `VECLIB_MAXIMUM_THREADS` caps the threads of
+libSparse and of Accelerate's BLAS; `VECLIB_MAXIMUM_THREADS=1` gives single-threaded,
+reproducible results. As of macOS 26.6, Accelerate reads it once, so set it before the first sparse or BLAS
+computation, in the shell or in `ENV` before `using AppleAccelerate`. Changing it later
+may apply to some operations and not others.
+
 ## Sub-factor extraction (Q, R, L, D, P)
 
 Individual factors of a factorization can be extracted with
@@ -470,9 +495,10 @@ the L/U values a from-scratch LU would alter (requires macOS 15.5+). Distinct fr
 
 ## Introspection
 
-[`numeric_options`](@ref AppleAccelerate.numeric_options) and
-[`symbolic_options`](@ref AppleAccelerate.symbolic_options) read back the options
-libSparse recorded for a completed factorization.
+[`numeric_options`](@ref AppleAccelerate.numeric_options) reads back the numeric
+options of the factors a factorization holds, and
+[`symbolic_options`](@ref AppleAccelerate.symbolic_options) the symbolic options
+libSparse recorded for it.
 
 [`inertia`](@ref AppleAccelerate.inertia) returns the number of positive, zero and
 negative pivots of an LDLᵀ factorization — the signs of the eigenvalues of the
@@ -503,6 +529,8 @@ factor's diagonal short of applying the sub-factor to every unit vector), so
 
 ```@docs
 AppleAccelerate.AASparseMatrix
+AppleAccelerate.AASparseMatrix(::AppleAccelerate._SymmetricCSC)
+AppleAccelerate.AASparseMatrix(::AbstractVector{<:Integer}, ::AbstractVector{<:Integer}, ::AbstractVector{T}, ::Integer, ::Integer) where T<:AppleAccelerate.vTypes
 AppleAccelerate.AAFactorization
 AppleAccelerate.muladd!
 AppleAccelerate.factor
@@ -511,7 +539,11 @@ AppleAccelerate.solve
 AppleAccelerate.solve!
 AppleAccelerate.refactor!
 AppleAccelerate.LinearAlgebra.issuccess(::AppleAccelerate.AAFactorization)
+Base.size(::AppleAccelerate.AAFactorization)
+AppleAccelerate.is_factored
+AppleAccelerate.has_inertia
 AppleAccelerate.SparseArrays.nonzeros(::AppleAccelerate.AASparseMatrix)
+AppleAccelerate.Base.Matrix(::AppleAccelerate.AASparseMatrix)
 AppleAccelerate.AAPreconditioner
 AppleAccelerate.solve_workspace_size
 AppleAccelerate.subfactor

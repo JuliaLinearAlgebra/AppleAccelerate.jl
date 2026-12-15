@@ -11,6 +11,9 @@
 #
 # Everything runs single-threaded, like test/bench/, so results are comparable run to run.
 
+# As of macOS 26.6, libSparse ignores set_num_threads, and Accelerate reads this once,
+# before its first computation
+ENV["VECLIB_MAXIMUM_THREADS"] = "1"
 using AppleAccelerate, BenchmarkTools, LinearAlgebra, Random, SparseArrays
 
 AppleAccelerate.set_num_threads(1)
@@ -90,7 +93,7 @@ if has(:AASparseMatrix, :cholesky, :solve)
         for T in (Float64, Float32), N in (1000, 5000)
             R = sprandn(T, N, N, 5 / N)
             S = SparseMatrixCSC{T,Int64}(R * R' + T(N) * I)
-            A = AA.AASparseMatrix(S)
+            A = AA.AASparseMatrix(Symmetric(S, :L))
             x = randn(T, N)
             g["spmv", string(T), N] = @benchmarkable $A * $x
             g["cholesky+solve", string(T), N] =

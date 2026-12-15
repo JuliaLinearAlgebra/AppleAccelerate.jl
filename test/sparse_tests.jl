@@ -4,6 +4,20 @@ using LinearAlgebra
 
 import AppleAccelerate: AAFactorization, AASparseMatrix, factor!, muladd!, refactor!, solve, solve!
 
+# One iteration of a solver that refactorizes a matrix whose values it updates in place
+# (as an interior-point method does): what it allocates. (A function, so that only the
+# calls are measured.)
+transposed_ldiv!(f, b) = ldiv!(transpose(f), b)
+
+function iteration_allocations(f, b, workspace, options, with_inertia)
+    return @allocated begin
+        AppleAccelerate.refactor!(f; options...)
+        issuccess(f) && AppleAccelerate.solve!(f, b, workspace)
+        with_inertia && issuccess(f) && AppleAccelerate.inertia(f)
+        AppleAccelerate.is_factored(f)
+    end
+end
+
 # Solve with `f` from `ntasks` concurrent tasks, alternating the default and the
 # workspace solves; whether every solution is right. (A function, so that the tasks are
 # not compiled as part of the test set.)
@@ -329,10 +343,6 @@ end
                 for j in 1:M
                     @test aaM[i,j] == sparseM[i,j]
                 end
-            end
-            denseM = Array(sparseM)
-            for i in 1:(N*M)
-                @test denseM[i] == aaM[i]
             end
         end
         @testset "transpose" begin
@@ -1765,6 +1775,51 @@ end
         @test AA.inertia(f) == (positive = n, zero = 0, negative = 0)
         @test Matrix(H) * AA.solve(f, b) ≈ b rtol = tol
     end
+    @testset "a scaling vector $T" for T in (Float32, Float64, ComplexF32, ComplexF64)
+        AA = AppleAccelerate
+        T <: Complex && something(AA.get_macos_version(), v"0.0.0") < v"15.5" && continue
+        Random.seed!(3)
+        n = 8
+        R = sprand(T, n, n, 0.4) + T(n) * I
+        H = R + R' + 2n * I
+        b = rand(T, n)
+        for (A, M, kind, len) in ((AASparseMatrix(Hermitian(H, :L)), H, :cholesky, n),
+                                  (AASparseMatrix(Hermitian(H, :L)), H, :ldlt, n),
+                                  (AASparseMatrix(R), R, :lu, 2n))
+            s = rand(len) .+ 1
+            f = AA.factor(A, kind; scaling = s)
+            @test AA.numeric_options(f).scalingMethod == AA.SparseScalingUser
+            # what libSparse recorded
+            @test AA.numeric_options(f) == AA._numeric_options(f._factorization)
+            @test M * (f \ b) ≈ b
+            s .= NaN                    # copied: changing it changes nothing
+            AA.refactor!(f)
+            @test M * (f \ b) ≈ b
+            # one given to refactor! is kept, for the next refactorization
+            AA.refactor!(f; scaling = rand(len) .+ 1)
+            @test AA.numeric_options(f).scaling == pointer(f._scaling)
+            GC.gc()
+            AA.refactor!(f)
+            @test M * (f \ b) ≈ b
+            # libSparse reads it, in a new factorization and in a refactorization
+            g = AA.factor(A, kind; scaling = fill(NaN, len), check = false)
+            @test !issuccess(g) || any(isnan, g \ b)
+            AA.refactor!(f; scaling = fill(NaN, len), check = false)
+            @test !issuccess(f) || any(isnan, f \ b)
+            AA.refactor!(f; scaling = rand(len) .+ 1)
+            @test M * (f \ b) ≈ b
+            # SparseScalingUser alone: no scaling
+            AA.refactor!(f; scaling = AA.SparseScalingUser)
+            @test M * (f \ b) ≈ b
+            @test_throws DimensionMismatch AA.factor(A, kind; scaling = ones(len + 1))
+            @test_throws DimensionMismatch AA.refactor!(f; scaling = ones(len - 1))
+            @test M * (f \ b) ≈ b
+        end
+        @test_throws ArgumentError AA.factor(R, :qr; scaling = ones(2n))
+        @test_throws ArgumentError AA.factor(R, AA.SparseFactorizationCholeskyAtA; scaling = ones(n))
+        @test_throws ArgumentError AA.factor(R, :lu; scaling = Float64[])
+    end
+
     @testset "refactor! guards: storage, QR of Hermitian storage, failed factor!" begin
         AA = AppleAccelerate
         n = 6
@@ -1949,6 +2004,58 @@ end
         @test Matrix(H) * AA.solve(f, b) ≈ b rtol = (real(T) == Float32 ? 1e-4 : 1e-10)
     end
 
+    @testset "failed factorizations are released" begin
+        AA = AppleAccelerate
+        # bytes in use in all malloc zones, where libSparse keeps its factors
+        function malloc_in_use()
+            GC.gc(); GC.gc()
+            stats = zeros(UInt64, 4)    # malloc_statistics_t; size_in_use is at byte 8
+            ccall(:malloc_zone_statistics, Cvoid, (Ptr{Cvoid}, Ptr{UInt64}), C_NULL, stats)
+            return Int(stats[2])
+        end
+        n = 20000                       # Cholesky factors of about 2 MB
+        S = tril(spdiagm(-1 => fill(-1.0, n - 1), 0 => fill(2.0, n), 1 => fill(-1.0, n - 1)))
+        bad = -S
+        A = AA.AASparseMatrix(Symmetric(copy(S), :L))
+        f = AA.factor(A, :cholesky)
+        b = rand(n)
+        set!(M) = copyto!(AA.nonzeros(A), nonzeros(M))
+        function cycle(k)
+            # a failed in-place refactorization, then a new numeric factorization
+            set!(bad); AA.refactor!(f, A; check = false)
+            set!(S); AA.refactor!(f, A; check = false)
+            # failed new numeric factorizations, which libSparse frees itself
+            set!(bad)
+            AA.refactor!(f, A; check = false, pivot_tolerance = 0.1)
+            AA.refactor!(f, A; check = false, pivot_tolerance = 0.01)
+            set!(S); AA.refactor!(f, A; check = false)
+            # failed factorizations of a new matrix, thrown or kept
+            @test_throws PosDefException AA.factor(AA.AASparseMatrix(Symmetric(bad, :L)), :cholesky)
+            @test !issuccess(AA.factor(AA.AASparseMatrix(Symmetric(bad, :L)), :cholesky; check = false))
+        end
+        foreach(cycle, 1:3)
+        before = malloc_in_use()
+        foreach(cycle, 1:20)
+        # they leaked about 8 MB per cycle
+        @test malloc_in_use() - before < 20 * 2^20
+        @test issuccess(f)
+        @test Symmetric(S, :L) * (f \ b) ≈ b
+    end
+
+    # a scaling value that libSparse does not know: it reports a parameter error (on macOS
+    # 26+; older versions accept it)
+    something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"26" &&
+    @testset "refactor! keeps the factorization when libSparse rejects the options" begin
+        AA = AppleAccelerate
+        S = sparse(SymTridiagonal(fill(4.0, 20), fill(-1.0, 19)))
+        f = AA.factor(S, :cholesky)
+        b = rand(20)
+        @test_throws ArgumentError AA.refactor!(f; scaling = Core.bitcast(AA.SparseScaling_t, 0x09))
+        @test issuccess(f)
+        @test AA.numeric_options(f).scalingMethod == AA.SparseScalingDefault
+        @test S * (f \ b) ≈ b
+    end
+
     @testset "in-place refactor! $T" for T in (Float32, Float64)
         AA = AppleAccelerate
         n = 40
@@ -2063,6 +2170,81 @@ end
         end
     end
 
+    @testset "transpose and adjoint solves $T" for T in (Float32, Float64, ComplexF32, ComplexF64)
+        AA = AppleAccelerate
+        T <: Complex && something(AA.get_macos_version(), v"0.0.0") < v"15.5" && continue
+        Random.seed!(5)
+        n = 12
+        R = sprand(T, n, n, 0.3) + T(n) * I
+        H = R + R' + 2n * I
+        Tl = sprand(T, n + 6, n, 0.3) + [T(n) * I; spzeros(T, 6, n)]
+        # (the matrix given to factor, the matrix it solves with, the kind)
+        cases = Any[(AASparseMatrix(R), R, :lu), (transpose(AASparseMatrix(R)), transpose(R), :lu),
+            (AASparseMatrix(R), R, :qr), (AASparseMatrix(Tl), Tl, :qr),
+            (AASparseMatrix(sparse(Tl')), sparse(Tl'), :qr), (adjoint(AASparseMatrix(Tl)), Tl', :qr),
+            (AASparseMatrix(Hermitian(H, :L)), H, :cholesky),
+            (AASparseMatrix(Hermitian(H, :U)), H, :ldlt),
+            (AASparseMatrix(Hermitian(H, :L)), H, AA.SparseFactorizationLDLTTPP),
+            (AASparseMatrix(Tl), Tl' * Tl, AA.SparseFactorizationCholeskyAtA)]
+        if T <: Complex
+            push!(cases, (adjoint(AASparseMatrix(R)), R', :qr),
+                  (adjoint(AASparseMatrix(Hermitian(H, :L))), H, :cholesky))
+            # (libSparse factors a complex symmetric matrix that is not Hermitian on macOS 26+)
+            if something(AA.get_macos_version(), v"0.0.0") >= v"26"
+                Sy = R + transpose(R) + 2n * I
+                push!(cases, (AASparseMatrix(Symmetric(Sy, :L)), Sy, :ldlt))
+            end
+        else
+            push!(cases, (adjoint(AASparseMatrix(R)), R', :lu))
+        end
+        for (A, M, kind) in cases, op in (transpose, adjoint)
+            f = AA.factor(A, kind)
+            Mop = Matrix(op(M))
+            @test size(op(f)) == size(Mop)
+            for B in (rand(T, size(Mop, 1)), rand(T, size(Mop, 1), 3))
+                X = Mop \ B
+                @test op(f) \ B ≈ X
+                @test ldiv!(similar(X), op(f), B) ≈ X
+                # in place: a vector of max(size(A)...) elements, or a matrix if square
+                m = max(size(Mop)..., size(f.matrixObj)...)
+                if B isa Vector
+                    @test ldiv!(op(f), [B; zeros(T, m - length(B))]) ≈ X
+                elseif size(f.matrixObj, 1) == size(f.matrixObj, 2)
+                    @test ldiv!(op(f), copy(B)) ≈ X
+                else
+                    @test_throws ArgumentError ldiv!(op(f), copy(B))
+                end
+            end
+        end
+        # computed on first use, and the size of the system solved
+        f = AAFactorization(R)
+        b = rand(T, n)
+        @test transpose(R) * (transpose(f) \ b) ≈ b
+        c = AA.factor(Tl, AA.SparseFactorizationCholeskyAtA)
+        @test size(c) == (n, n) && size(c, 2) == n && size(c, 3) == 1
+        q = AA.factor(Tl, :qr)
+        @test size(q) == size(Tl) && size(q, 1) == n + 6 && size(q, 2) == n
+        @test_throws DimensionMismatch AA.factor(Tl, :qr)' \ rand(T, n + 6)
+        @test_throws DimensionMismatch ldiv!(zeros(T, n), AA.factor(Tl, :qr)', rand(T, n))
+        # an in-place solve that throws leaves the right-hand side as it was, also when
+        # it solves through the conjugate (the transpose of a complex Hermitian matrix)
+        short = rand(T, n - 1)
+        saved = copy(short)
+        @test_throws DimensionMismatch ldiv!(transpose(AA.factor(AASparseMatrix(Hermitian(H, :L)))), short)
+        @test short == saved
+        # an in-place solve of a square system checks the rows of the right-hand side
+        for kind in (:qr, :lu, :cholesky, :ldlt)
+            g = AA.factor(kind in (:qr, :lu) ? AASparseMatrix(R) : AASparseMatrix(Hermitian(H, :L)), kind)
+            for op in (identity, transpose, adjoint), xb in (rand(T, n - 1, 2), rand(T, n + 1, 2), rand(T, n + 1))
+                @test_throws DimensionMismatch ldiv!(op(g), copy(xb))
+            end
+        end
+        # a failed factorization throws, as for the solves with it
+        bad = AA.factor(AASparseMatrix(Hermitian(-H, :L)), :cholesky; check = false)
+        @test_throws PosDefException bad' \ b
+        @test_throws PosDefException ldiv!(transpose(bad), copy(b))
+    end
+
     @testset "rectangular solves and CholeskyAtA" begin
         AA = AppleAccelerate
         Random.seed!(11)
@@ -2097,6 +2279,19 @@ end
         GS = Matrix(S)' * Matrix(S)
         @test GS * AA.solve!(cs, copy(B5)) ≈ B5
         @test GS * AA.solve!(cs, copy(B5), Vector{UInt8}(undef, AA.solve_workspace_size(cs, 2))) ≈ B5
+        # in place with the QR of a view, which libSparse analyses as the matrix viewed:
+        # the solution has as many rows as the view has columns
+        for T in (Float64, ComplexF64)
+            Tc = sprandn(T, 9, 5, 0.6) + sparse(1:5, 1:5, T(5), 9, 5)
+            Ta = AA.AASparseMatrix(Tc)
+            for (A, M) in ((adjoint(Ta), Tc'), (adjoint(AA.AASparseMatrix(sparse(Tc'))), Tc), (Ta, Tc))
+                qv = AA.factor(A, :qr)
+                bv = rand(T, size(M, 1))
+                xb = AA.solve!(qv, [bv; zeros(T, max(size(M)...) - length(bv))])
+                @test length(xb) == size(M, 2)
+                @test xb ≈ Matrix(M) \ bv
+            end
+        end
     end
 
     @testset "workspace solves need a computed factorization" begin
@@ -2184,6 +2379,10 @@ end
             @test (@allocated ldiv!(f, B)) == 0
             @test (@allocated solve!(f, b, ws)) == 0
             @test (@allocated solve!(f, B, ws)) == 0
+            # and with the transpose (in a function, where Julia 1.11 elides the wrapper)
+            transposed_ldiv!(f, b); transposed_ldiv!(f, B)
+            @test (@allocated transposed_ldiv!(f, b)) == 0
+            @test (@allocated transposed_ldiv!(f, B)) == 0
         end
     end
 
@@ -2353,5 +2552,175 @@ end
         F = AAFactorization(Symmetric(K, :U))
         @test issymmetric(F.matrixObj)
         @test Matrix(K) * AA.solve(F, b) ≈ b
+    end
+
+    @testset "is_factored and has_inertia" begin
+        AA = AppleAccelerate
+        n = 10
+        A = sprandn(n, n, 0.3) + 10I
+        H = A + A' + 40I
+        K = spdiagm(-1 => ones(n - 1), 0 => [(-1)^i * 4.0 for i in 1:n], 1 => ones(n - 1))
+        f = AAFactorization(A)
+        @test !AA.is_factored(f)
+        factor!(f)
+        @test AA.is_factored(f)
+        for (k, b) in ((:cholesky, true), (:ldlt, true), (AA.SparseFactorizationLDLTTPP, true),
+                       (AA.SparseFactorizationLDLTSBK, false), (AA.SparseFactorizationLDLTUnpivoted, false),
+                       (:lu, false), (:qr, false), (:auto, false))
+            @test AA.has_inertia(k) == b
+        end
+        @test_throws ArgumentError AA.has_inertia(:nope)
+        # a Cholesky factorization has the inertia of a positive definite matrix
+        @test AA.inertia(AA.factor(Symmetric(H, :L), :cholesky)) == (positive = n, zero = 0, negative = 0)
+        @test AA.inertia(AA.factor(Symmetric(K, :L), :ldlt)) == (positive = n ÷ 2, zero = 0, negative = n ÷ 2)
+        # ... a failed one is factored, but inertia throws
+        c = AA.factor(Symmetric(K, :L), :cholesky; check = false)
+        @test AA.is_factored(c)
+        @test_throws ArgumentError AA.inertia(c)
+    end
+
+    @testset "values shared with copy_values = false" begin
+        AA = AppleAccelerate
+        n = 8
+        K = spdiagm(-1 => ones(n - 1), 0 => [(-1)^i * 4.0 for i in 1:n], 1 => ones(n - 1))
+        b = rand(n)
+        # copy_values = false shares the values
+        L = tril(K)
+        B = AASparseMatrix(Symmetric(L, :L); copy_values = false)
+        @test nonzeros(B) === nonzeros(L)
+        f = AA.factor(B, :ldlt)
+        nonzeros(L) .*= 2
+        refactor!(f)
+        @test 2K * (f \ b) ≈ b
+        S = copy(K)
+        @test nonzeros(AASparseMatrix(S; copy_values = false)) === nonzeros(S)
+        H = sparse(ComplexF64.(K) + spdiagm(1 => fill(1im, n - 1), -1 => fill(-1im, n - 1)))
+        HL = tril(H)
+        @test nonzeros(AASparseMatrix(Hermitian(HL, :L); copy_values = false)) === nonzeros(HL)
+        # the imaginary part of the diagonal is ignored, not written over
+        HD = HL + spdiagm(0 => fill(0.5im, n))
+        vals = copy(nonzeros(HD))
+        AASparseMatrix(Hermitian(HD, :L); copy_values = false)
+        @test nonzeros(HD) == vals
+        # ... and needs an element type libSparse supports
+        @test_throws "element type" AASparseMatrix(round.(Int, K); copy_values = false)
+        @test_throws "element type" AASparseMatrix(Symmetric(round.(Int, tril(K)), :L); copy_values = false)
+    end
+
+    @testset "display and conversion" begin
+        AA = AppleAccelerate
+        rng = MersenneTwister(4)
+        A = sprand(rng, 12, 12, 0.3) + I
+        S = A + A'
+        C = sprand(rng, ComplexF64, 12, 12, 0.3)
+        H = C + C' + 12I
+        x, y = rand(rng, 12), rand(rng, 12)
+        for (M, K) in ((AASparseMatrix(A), A), (transpose(AASparseMatrix(A)), sparse(transpose(A))),
+                       (AASparseMatrix(Symmetric(S, :L)), S), (AASparseMatrix(Symmetric(S, :U)), S),
+                       (AASparseMatrix(Hermitian(H, :L)), H), (AASparseMatrix(C)', sparse(C')))
+            @test SparseMatrixCSC(M) == K && Matrix(M) == Array(M) == Matrix(K)
+            @test size(M) == size(K) && size(M, 1) == 12 && size(M, 3) == 1 && eltype(M) == eltype(K)
+            @test all(M[i, j] == K[i, j] for i in 1:12, j in 1:12)
+            @test_throws BoundsError M[13, 1]
+            @test checkbounds(Bool, M, 12, 12) && !checkbounds(Bool, M, 0, 1) && !checkbounds(Bool, M, 1, 13)
+            @test_throws BoundsError checkbounds(M, 13, 1)
+            # display as for the SparseMatrixCSC
+            body(io_f) = (b = IOBuffer(); io_f(b); String(take!(b)))
+            shown = sprint(show, MIME"text/plain"(), M)
+            @test startswith(shown, "12×12 ") && occursin("AASparseMatrix{$(eltype(M))}:\n", shown)
+            @test endswith(shown, body(io -> Base.print_array(io, K)))
+            @test sprint(show, M) == "AASparseMatrix(" * sprint(show, K) * ")"
+        end
+        # a rectangular one shows its rows, then its columns
+        R = sprand(MersenneTwister(2), 12, 7, 0.3)
+        @test startswith(sprint(show, MIME"text/plain"(), AASparseMatrix(R)), "12×7 ")
+    end
+
+    @testset "an iteration allocates nothing $T" for T in (Float32, Float64,
+            (something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"15.5" ? (ComplexF32, ComplexF64) : ())...)
+        AA = AppleAccelerate
+        n = 40
+        # Hermitian for a complex T, so that refactor! takes libSparse's Hermitian kernels
+        off = T <: Complex ? -im : -1
+        K = SparseMatrixCSC{T, Int}(spdiagm(-1 => fill(off, n - 1), 0 => fill(4.0, n),
+                                            1 => fill(conj(off), n - 1)))
+        L = tril(K)
+        for (M, kind) in ((AASparseMatrix(Hermitian(L, :L); copy_values = false), :ldlt),
+                          (AASparseMatrix(Hermitian(L, :L); copy_values = false), :cholesky),
+                          (AASparseMatrix(K; copy_values = false), :lu),
+                          (AASparseMatrix(K; copy_values = false), :qr))
+            f = AA.factor(M, kind; check = false)
+            b = ones(T, n)
+            ws = Vector{UInt8}(undef, AA.solve_workspace_size(f))
+            for options in ((; check = false), (; pivot_tolerance = 0.01, zero_tolerance = 1e-20, check = false))
+                iteration_allocations(f, b, ws, options, AA.has_inertia(kind))   # the options are applied once
+                @test iteration_allocations(f, b, ws, options, AA.has_inertia(kind)) == 0
+            end
+        end
+    end
+
+    @testset "a user pivot order (perm)" begin
+        AA = AppleAccelerate
+        # an arrow matrix: pivoting the hub (variable 1) first fills the whole factor,
+        # last fills nothing
+        n = 200
+        S = spdiagm(0 => fill(4.0n, n)); S[2:n, 1] .= 1.0; S[1, 2:n] .= 1.0
+        b = collect(1.0:n)
+        factor_size(f) = Int(f._factorization.symbolicFactorization.factorSize_Double)
+        hub_last = [2:n; 1]
+        hub_first = [1; n:-1:2]   # not an involution, so its inverse is a different order
+        for kind in (:cholesky, :ldlt)
+            last = AA.factor(Symmetric(S, :L), kind; perm = hub_last)
+            first = AA.factor(Symmetric(S, :L), kind; perm = hub_first)
+            @test factor_size(last) < factor_size(first) / 10
+            @test S * (last \ b) ≈ b
+            @test S * (first \ b) ≈ b
+        end
+        # the inertia of an indefinite matrix
+        Sneg = copy(S); Sneg[n, n] = -4.0n
+        f = AA.factor(Symmetric(Sneg, :L), :ldlt; perm = hub_last)
+        @test Tuple(AA.inertia(f)) == (n - 1, 0, 1)
+        @test Sneg * (f \ b) ≈ b
+        # factor! on an AAFactorization, and refactor! keeps the order
+        f = AA.AAFactorization(sparse(Symmetric(S, :L)))
+        AA.factor!(f, AA.SparseFactorizationLDLT; perm = hub_last)
+        sz = factor_size(f)
+        AA.refactor!(f, sparse(Symmetric(2 .* S, :L)))
+        @test factor_size(f) == sz
+        @test 2 .* (S * (f \ b)) ≈ b
+        # misuse
+        L = Symmetric(S, :L)
+        @test_throws ArgumentError AA.factor(L, :cholesky; perm = [1:n-1; 1])        # not a permutation
+        @test_throws ArgumentError AA.factor(L, :cholesky; perm = collect(1:n-1))    # wrong length
+        @test_throws ArgumentError AA.factor(L, :cholesky; perm = Float64.(1:n))     # not integers
+        @test_throws ArgumentError AA.factor(L, :cholesky; perm = hub_last, order = AA.SparseOrderAMD)
+        @test_throws ArgumentError AA.factor(S, :lu; perm = hub_last)
+        @test_throws ArgumentError AA.factor(S, :qr; perm = hub_last)
+        f = AA.factor(L, :ldlt)
+        @test_throws ArgumentError AA.factor!(f; perm = hub_last)
+        @test_throws ArgumentError AA.refactor!(f; perm = hub_last)
+    end
+    @testset "deepcopy" begin
+        AA = AppleAccelerate
+        A = sprand(MersenneTwister(1), 300, 300, 0.02) + 10I
+        b = rand(300)
+        # A copy of a matrix has its own arrays. (Before, it pointed to those of the
+        # original, and read freed memory once the original was collected.)
+        M = AASparseMatrix(A)
+        C = deepcopy(M)
+        @test C.matrix.data == pointer(C._nzval) && C._nzval !== M._nzval
+        @test C * b == M * b
+        S = AASparseMatrix(Symmetric(tril(A + A'), :L))
+        @test deepcopy(S) * b ≈ (A + A') * b
+        # a matrix held twice is copied once
+        P = deepcopy((M, M))
+        @test P[1] === P[2] && P[1] !== M
+        # what libSparse computed is not copied
+        f = AA.factor(S, :ldlt)
+        for x in (f, AA.subfactor(f, AA.SparseSubfactorL), AA.AAPreconditioner(S))
+            @test_throws ArgumentError deepcopy(x)
+        end
+        @test_throws "factor(A)" deepcopy(f)
+        @test_throws ArgumentError deepcopy((M, f))   # also inside another object
     end
 end
