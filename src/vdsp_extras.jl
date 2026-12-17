@@ -29,7 +29,7 @@ for (intT, width, u) in ((Int8, 8, ""), (Int16, 16, ""), (Int32, 32, ""),
 end
 
 @noinline _bad_rounding(r) =
-    throw(ArgumentError("rounding must be :trunc or :nearest; got $(repr(r))"))
+    throw(ArgumentError("rounding must be :trunc or :nearest; got :$(r)"))
 
 """
     float_to_int!(C::StridedVector{I}, A::StridedVector{T}; rounding = :trunc) -> C

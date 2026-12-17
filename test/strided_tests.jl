@@ -83,6 +83,7 @@ end
         @test AA.ztoc(_contig(re), _contig(im)) ≈ X
         # … and rejected, not misread, when non-contiguous.
         @test_throws ArgumentError AA.polar(_stepped(X))
+        @test_throws "array with strides (2,);" AA.polar(_stepped(X))
         @test_throws ArgumentError AA.ctoz(_stepped(X))
         @test_throws ArgumentError AA.ztoc(_stepped(re), _stepped(im))
     end

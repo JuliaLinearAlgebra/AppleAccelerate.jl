@@ -34,6 +34,20 @@ jobs:
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
+  trim:
+    name: juliac --trim
+    runs-on: macOS-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          # trimming a program that loads AppleAccelerate needs Julia 1.13
+          version: '1.13'
+      - uses: julia-actions/cache@v3
+      - name: Install dependencies
+        run: julia --project=test/trim -e 'using Pkg; Pkg.instantiate()'
+      - name: Build a trimmed program and run it
+        run: julia --project=test/trim test/trim/runtests.jl
   jetls:
     name: JETLS check
     # The wrappers are only included on Apple platforms.

@@ -1,0 +1,12 @@
+[deps]
+AppleAccelerate = "13e28ba4-7ad8-5781-acae-3021b1ed3924"
+JuliaC = "acedd4c2-ced6-4a15-accc-2607eb759ba2"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[sources]
+AppleAccelerate = {path = "../.."}
+
+[compat]
+JuliaC = "0.3"

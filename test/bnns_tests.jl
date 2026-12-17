@@ -347,6 +347,8 @@ if AA.get_macos_version() >= v"15"
     @test_throws ArgumentError AA.bnns_graph_run(c)                                      # missing input
     @test_throws ArgumentError AA.bnns_graph_run!(c, "x" => Xr, "z" => Z)               # intents swapped
     @test_throws ArgumentError AA.bnns_graph_run!(c, ("z" => Z, "z" => Z), "x" => Xr)   # duplicate
+    @test_throws ArgumentError AA.bnns_graph_run!(c, ("z" => Z, Z), "x" => Xr)          # not a pair
+    @test_throws ArgumentError AA.bnns_graph_run!(c, "z" => Z, ["x" => Xr, Xr])
     misaligned = unsafe_wrap(Vector{UInt8}, pointer(ws) + 1, length(ws) - 1)             # aliases `ws`
     @test_throws ArgumentError AA.bnns_graph_run!(c, "z" => Z, "x" => Xr; workspace = misaligned)
     @test_throws DimensionMismatch AA.bnns_graph_execute!(c, AA.LibAccelerate.bnns_graph_argument_t[])

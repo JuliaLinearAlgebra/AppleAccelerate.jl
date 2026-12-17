@@ -631,8 +631,8 @@ wiener
 Generate a Blackman window of the given length.
 Wraps [`vDSP_blkman_window`](https://developer.apple.com/documentation/accelerate/vdsp_blkman_window).
 """
-function blackman(length::Int, rtype::DataType=Float64)
-    result::Vector{rtype} = Array{rtype}(undef, length)
+function blackman(length::Int, ::Type{rtype}=Float64) where rtype
+    result = Vector{rtype}(undef, length)
     blackman!(result, length, 0)
 end
 
@@ -642,8 +642,8 @@ end
 Generate a Hamming window of the given length.
 Wraps [`vDSP_hamm_window`](https://developer.apple.com/documentation/accelerate/vdsp_hamm_window).
 """
-function hamming(length::Int, rtype::DataType=Float64)
-    result::Vector{rtype} = Array{rtype}(undef, length)
+function hamming(length::Int, ::Type{rtype}=Float64) where rtype
+    result = Vector{rtype}(undef, length)
     hamming!(result, length, 0)
 end
 
@@ -653,8 +653,8 @@ end
 Generate a Hanning window of the given length.
 Wraps [`vDSP_hann_window`](https://developer.apple.com/documentation/accelerate/vdsp_hann_window).
 """
-function hanning(length::Int, rtype::DataType=Float64)
-    result::Vector{rtype} = Array{rtype}(undef, length)
+function hanning(length::Int, ::Type{rtype}=Float64) where rtype
+    result = Vector{rtype}(undef, length)
     hanning!(result, length, 0)
 end
 
@@ -769,11 +769,11 @@ function dct(X::StridedVector{Float32}, dct_type::Int=2)
     return dct(X, setup)
 end
 
-@noinline _dct_no_float64() = throw(ArgumentError(string(
-    "Apple's Accelerate framework provides only a single-precision DCT ",
-    "(vDSP_DCT_CreateSetup/vDSP_DCT_Execute); no Float64 variant exists in vDSP. ",
-    "Convert the input to Float32 (e.g. dct(Float32.(x))) or use FFTW.jl for a ",
-    "double-precision DCT.")))
+@noinline _dct_no_float64() = throw(ArgumentError(
+    "Apple's Accelerate framework provides only a single-precision DCT \
+    (vDSP_DCT_CreateSetup/vDSP_DCT_Execute); no Float64 variant exists in vDSP. \
+    Convert the input to Float32 (e.g. dct(Float32.(x))) or use FFTW.jl for a \
+    double-precision DCT."))
 
 dct(::StridedVector{Float64}, ::DFTSetup) = _dct_no_float64()
 dct(::StridedVector{Float64}, ::Int=2) = _dct_no_float64()
@@ -2817,10 +2817,10 @@ for (CT, setfn) in ((Float32, :vDSP_biquad_SetCoefficientsSingle),
     end
 end
 
-@noinline _biquad_setcoeff_no_double() = throw(ArgumentError(string(
-    "vDSP provides coefficient setters only for the single-precision biquad setup ",
-    "(vDSP_biquad_Setup); there is no setter for the Float64 vDSP_biquad_SetupD. ",
-    "Use a Biquad{Float32}, or recreate the Float64 setup with new coefficients.")))
+@noinline _biquad_setcoeff_no_double() = throw(ArgumentError(
+    "vDSP provides coefficient setters only for the single-precision biquad setup \
+    (vDSP_biquad_Setup); there is no setter for the Float64 vDSP_biquad_SetupD. \
+    Use a Biquad{Float32}, or recreate the Float64 setup with new coefficients."))
 biquad_setcoefficients!(::Biquad{Float64}, ::Vector, ::Integer=0, ::Integer=0) = _biquad_setcoeff_no_double()
 
 """

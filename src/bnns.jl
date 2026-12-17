@@ -305,12 +305,12 @@ Top-`K` values and their 0-based indices along Julia dimension `dim` via
 Supported element types: `Float32`, `Float16`, `Int8`, `Int16`, `Int32`,
 `UInt8`, `UInt16` (BNNS rejects the wider integer types).
 """
-function bnns_topk(input::Array{T}, K::Integer; dim::Integer = 1) where {T<:_BNNSTopKTypes}
-    1 <= dim <= ndims(input) || throw(ArgumentError("BNNS: dim $dim out of range for a $(ndims(input))-D array"))
+function bnns_topk(input::Array{T,N}, K::Integer; dim::Integer = 1) where {T<:_BNNSTopKTypes,N}
+    1 <= dim <= N || throw(ArgumentError("BNNS: dim $dim out of range for a $N-D array"))
     1 <= K <= size(input, dim) || throw(ArgumentError("BNNS: K = $K out of range 1:$(size(input, dim))"))
-    osz = collect(size(input)); osz[dim] = K
-    vals = Array{T}(undef, osz...)
-    inds = Array{Int32}(undef, osz...)
+    osz = ntuple(d -> d == dim ? Int(K) : size(input, d), Val(N))
+    vals = Array{T,N}(undef, osz)
+    inds = Array{Int32,N}(undef, osz)
     di = _desc(input); dv = _desc(vals); dind = _desc(inds)
     GC.@preserve input vals inds begin
         _bnns_check(LA.BNNSDirectApplyTopK(Csize_t(K), Csize_t(dim - 1), Csize_t(1),
@@ -333,13 +333,12 @@ sums saturate at `floatmax(Float16)` = 65504) and `Int32`. For `Int32` only the
 reductions that are exact in integers are offered (`:sum`, `:max`, `:min`,
 `:sumsquare`, `:l1`, `:product`); `:mean`, `:l2` and `:logsumexp` throw.
 """
-function bnns_reduce(func::Symbol, input::Array{T}; dim::Integer = 1) where {T<:_BNNSReduceTypes}
-    haskey(_BNNS_REDUCE, func) || throw(ArgumentError("BNNS: unsupported reduce $(repr(func))"))
+function bnns_reduce(func::Symbol, input::Array{T,N}; dim::Integer = 1) where {T<:_BNNSReduceTypes,N}
+    haskey(_BNNS_REDUCE, func) || throw(ArgumentError("BNNS: unsupported reduce :$(func)"))
     (T === Int32 && func in (:mean, :l2, :logsumexp)) && throw(ArgumentError(
-        "BNNS: reduce $(repr(func)) is not exact for Int32 input; convert to Float32 first"))
+        "BNNS: reduce :$(func) is not exact for Int32 input; convert to Float32 first"))
     1 <= dim <= ndims(input) || throw(ArgumentError("BNNS: dim $dim out of range for a $(ndims(input))-D array"))
-    osz = collect(size(input)); osz[dim] = 1
-    O = zeros(T, osz...)
+    O = zeros(T, ntuple(d -> d == dim ? 1 : size(input, d), Val(N)))
     di = _desc(input); do_ = _desc(O)
     lp = Ref(LA.BNNSLayerParametersReduction(di, do_, _empty_desc(),
             LA.BNNSReduceFunction(_BNNS_REDUCE[func]), 0.0f0))
@@ -995,11 +994,12 @@ function bnns_graph_context_set_dynamic_shapes!(c::BNNSGraphContext, shapes; fun
     names = bnns_graph_argument_names(c.graph, func)
     intents = bnns_graph_argument_intents(c.graph, func)
     bufs = Vector{UInt64}[UInt64[] for _ in names]
-    for (k, dims) in _name_pairs(shapes)
+    _foreach_pair(_name_pairs(shapes)) do (k, dims)
         i = findfirst(==(k), names)
-        i === nothing && throw(ArgumentError("BNNS: graph has no argument named $(repr(k)); arguments are $(names)"))
-        intents[i] === :out && throw(ArgumentError("BNNS: $(repr(k)) is an output; only input shapes can be set"))
-        bufs[i] = UInt64[reverse(collect(dims))...]
+        i === nothing && throw(ArgumentError("BNNS: graph has no argument named \"$k\"; arguments are " *
+            join(("\"" * n * "\"" for n in names), ", ")))
+        intents[i] === :out && throw(ArgumentError("BNNS: \"$k\" is an output; only input shapes can be set"))
+        bufs[i] = UInt64[dims[j] for j in length(dims):-1:1]
     end
     # Outputs get a rank-sized buffer so BNNS can report their deduced shape back.
     for i in eachindex(names)
@@ -1012,19 +1012,38 @@ function bnns_graph_context_set_dynamic_shapes!(c::BNNSGraphContext, shapes; fun
         st < 0 && error("BNNSGraphContextSetDynamicShapes failed with status $st")
     end
     info = bnns_graph_arguments(c; func)
-    return [names[i] => (intents[i] === :out ? Tuple(Int.(reverse(bufs[i]))) : info[i].size)
-            for i in eachindex(names)]
+    return Pair{String,Dims}[intents[i] === :out ? _shape_pair(names[i], bufs[i]) :
+                             _shape_pair(names[i], info[i].size) for i in eachindex(names)]
+end
+
+# `name => d`, with `d` the shape BNNS reports in `b` (reversed for column-major
+# storage), or a shape `d` already. Each rank, up to the 8 of a BNNS tensor, has its own
+# branch, in which the shape has a length known at compile time.
+_shape_pair(name::String, b::Vector{UInt64}) =
+    _shape_pair(name, length(b), j -> Int(b[length(b) + 1 - j]))
+_shape_pair(name::String, @nospecialize(d::Dims)) = _shape_pair(name, length(d), j -> getfield(d, j)::Int)
+function _shape_pair(name::String, n::Int, entry::F) where F
+    0 <= n <= 8 || throw(ArgumentError("BNNS: a tensor of rank $n"))
+    return Base.Cartesian.@nif 9 k -> n == k - 1 k -> Pair{String,Dims}(name, ntuple(entry, Val(k - 1)))
 end
 
 _graph_rank(c, name, func) = Int(bnns_graph_context_get_tensor(c, name; func, fill_shapes = false).rank)
 
 # Normalise `name => value` collections (a pair, a tuple/vector of pairs, a Dict,
 # a NamedTuple) to `String`-keyed pairs.
+# A pair, tuple or NamedTuple gives a tuple, which keeps the type of each value.
 _name_pairs(x::Pair) = (String(first(x)) => last(x),)
-_name_pairs(x::Union{AbstractDict,NamedTuple}) = [String(k) => v for (k, v) in pairs(x)]
-_name_pairs(x::Union{Tuple,AbstractVector}) =
-    all(p -> p isa Pair, x) ? [String(first(p)) => last(p) for p in x] :
-        throw(ArgumentError("BNNS: expected `name => value` pairs"))
+_name_pairs(x::NamedTuple) = map((k, v) -> String(k) => v, keys(x), values(x))
+_name_pairs(x::Tuple) = map(_name_pair, x)
+_name_pairs(x::AbstractDict) = [String(k) => v for (k, v) in pairs(x)]
+_name_pairs(x::AbstractVector) = [_name_pair(p) for p in x]
+_name_pair(p::Pair) = String(first(p)) => last(p)
+_name_pair(_) = throw(ArgumentError("BNNS: expected `name => value` pairs"))
+
+# `f` applied to each element of `x`, a tuple through recursion, which compiles
+# for the type of each element
+_foreach_pair(f, x::Tuple) = (isempty(x) || (f(first(x)); _foreach_pair(f, Base.tail(x))); nothing)
+_foreach_pair(f, x) = (foreach(f, x); nothing)
 
 """
     bnns_graph_context_get_tensor(c, argument; func=nothing, fill_shapes=true) -> BNNSTensor
@@ -1131,9 +1150,22 @@ function bnns_graph_arguments(c::BNNSGraphContext; func = nothing)
     intents = bnns_graph_argument_intents(g, func)
     return map(names, intents) do name, intent
         t = bnns_graph_context_get_tensor(c, name; func, fill_shapes = true)
-        shape = ntuple(i -> max(Int(t.shape[i]), 0), Int(t.rank))
-        BNNSGraphArgument(name, intent, _julia_type(t.data_type), shape, reverse(shape))
+        _graph_argument(name, intent, t)
     end
+end
+
+# The argument `name` described by the tensor `t`. Each rank, up to the 8 of a BNNS
+# tensor, has its own branch, in which the shape has a length known at compile time.
+function _graph_argument(name::String, intent::Symbol, t::LA.BNNSTensor)
+    T = _julia_type(t.data_type)
+    r = Int(t.rank)
+    0 <= r <= 8 || throw(ArgumentError("BNNS: a tensor of rank $r"))
+    return Base.Cartesian.@nif 9 k -> r == k - 1 k -> _graph_argument(name, intent, T, t, Val(k - 1))
+end
+
+function _graph_argument(name, intent, T, t, ::Val{N}) where N
+    shape = ntuple(i -> max(Int(t.shape[i]), 0), Val(N))
+    return BNNSGraphArgument(name, intent, T, shape, reverse(shape))
 end
 
 bnns_graph_arguments(g::BNNSGraph; func = nothing) =
@@ -1153,38 +1185,52 @@ writes the arrays' memory directly.
 Pass a reusable page-aligned `workspace` from [`bnns_graph_workspace`](@ref) to
 keep repeated calls allocation-free. A context must not be run from two threads at
 once.
+
+Given as pairs, a tuple of pairs or a `NamedTuple`, the arrays keep their types, so
+that the call compiles without runtime dispatch, as `juliac --trim` requires; a `Dict`
+or a vector of pairs holds them as an abstract type. [`bnns_graph_run`](@ref), which
+returns a `Dict{String,Array}`, cannot be compiled by `juliac --trim`.
 """
 function bnns_graph_run!(c::BNNSGraphContext, outputs, inputs; func = nothing,
                          workspace::Vector{UInt8} = UInt8[])
     info = bnns_graph_arguments(c; func)
-    given = Dict{String,Array}()
-    for (src, isout) in ((outputs, true), (inputs, false)), (k, A) in _name_pairs(src)
-        i = findfirst(a -> a.name == k, info)
-        i === nothing && throw(ArgumentError(
-            "BNNS: graph has no argument named $(repr(k)); arguments are $([a.name for a in info])"))
-        a = info[i]
-        (isout ? a.intent !== :in : a.intent !== :out) || throw(ArgumentError(
-            "BNNS: $(repr(k)) is an $(a.intent === :in ? "input" : "output"), passed as an $(isout ? "output" : "input")"))
-        haskey(given, k) && throw(ArgumentError("BNNS: argument $(repr(k)) supplied more than once"))
-        A isa Array || throw(ArgumentError(
-            "BNNS: argument $(repr(k)) must be a dense Array, got $(typeof(A)); collect it first"))
-        eltype(A) === a.eltype || throw(ArgumentError(
-            "BNNS: argument $(repr(k)) must have element type $(a.eltype), got $(eltype(A))"))
-        (ndims(A) == length(a.size) && all(d -> a.size[d] == 0 || a.size[d] == size(A, d), 1:ndims(A))) ||
-            throw(DimensionMismatch("BNNS: argument $(repr(k)) must have size $(a.size) " *
-                "(model shape $(a.shape), reversed for column-major storage), got $(size(A))"))
-        given[k] = A
-    end
-    missing_args = [a.name for a in info if !haskey(given, a.name)]
-    isempty(missing_args) || throw(ArgumentError("BNNS: missing graph arguments $(missing_args)"))
-    arrays = Array[given[a.name] for a in info]
-    GC.@preserve arrays begin
-        args = [LA.bnns_graph_argument_t(Ptr{Cvoid}(pointer(A)), Csize_t(sizeof(A))) for A in arrays]
+    outs = _name_pairs(outputs)
+    ins = _name_pairs(inputs)
+    args = Vector{LA.bnns_graph_argument_t}(undef, length(info))
+    given = falses(length(info))
+    GC.@preserve outs ins begin
+        _foreach_pair(p -> _graph_argument!(args, given, info, first(p), last(p), true), outs)
+        _foreach_pair(p -> _graph_argument!(args, given, info, first(p), last(p), false), ins)
+        all(given) || throw(ArgumentError("BNNS: missing graph arguments " *
+            join(("\"" * info[i].name * "\"" for i in eachindex(info) if !given[i]), ", ")))
         _bnns_check(LA.BNNSGraphContextSetArgumentType(c.ctx,
             LA.BNNSGraphArgumentType(LA.BNNSGraphArgumentTypePointer)), "BNNSGraphContextSetArgumentType")
         bnns_graph_execute!(c, args; func, workspace)
     end
     return outputs
+end
+
+# Check the array `A` given for the argument named `k`, as an output if `isout`, and put
+# a pointer to it in its place in `args`.
+function _graph_argument!(args::Vector{LA.bnns_graph_argument_t}, given::BitVector,
+                         info::Vector{BNNSGraphArgument}, k::String, A, isout::Bool)
+    i = findfirst(a -> a.name == k, info)
+    i === nothing && throw(ArgumentError("BNNS: graph has no argument named \"$k\"; arguments are " *
+        join(("\"" * a.name * "\"" for a in info), ", ")))
+    a = info[i]
+    (isout ? a.intent !== :in : a.intent !== :out) || throw(ArgumentError(
+        "BNNS: \"$k\" is an $(a.intent === :in ? "input" : "output"), passed as an $(isout ? "output" : "input")"))
+    given[i] && throw(ArgumentError("BNNS: argument \"$k\" supplied more than once"))
+    A isa Array || throw(ArgumentError(
+        "BNNS: argument \"$k\" must be a dense Array, got $(typeof(A)); collect it first"))
+    eltype(A) === a.eltype || throw(ArgumentError(
+        "BNNS: argument \"$k\" must have element type $(a.eltype), got $(eltype(A))"))
+    (ndims(A) == length(a.size) && all(d -> a.size[d] == 0 || a.size[d] == size(A, d), 1:ndims(A))) ||
+        throw(DimensionMismatch("BNNS: argument \"$k\" must have size $(_dims_string(a.size)) " *
+            "(model shape $(_dims_string(a.shape)), reversed for column-major storage), got $(size(A))"))
+    args[i] = LA.bnns_graph_argument_t(Ptr{Cvoid}(pointer(A)), Csize_t(sizeof(A)))
+    given[i] = true
+    return nothing
 end
 
 """

@@ -2492,6 +2492,20 @@ _iter_method(::Val{:lsmr},  o::SparseLSMROptions)  = SparseIterativeMethod(Cint(
     SparseIterativeInternalError = Integer(LibAccelerate.SparseIterativeInternalError)
 end
 
+# The package's enums print their names from a table.
+function _print_enum(io::IO, x, names)
+    for (v, name) in names
+        v == x && return print(io, name)
+    end
+    return print(io, Integer(x))
+end
+
+for E in (SparseFactorization_t, SparseOrder_t,
+          SparseScaling_t, SparseStatus_t, SparseControl_t, SparseIterativeStatus_t)
+    names = Tuple(v => String(Symbol(v)) for v in instances(E))
+    @eval Base.print(io::IO, x::$E) = _print_enum(io, x, $names)
+end
+
 # ============================================================
 # Preconditioners (opaque handle)
 # ============================================================
@@ -2522,7 +2536,7 @@ end
 function _precond_symbol(p::Symbol)
     p === :diagonal    && return SparsePreconditionerDiagonal
     p === :diagscaling && return SparsePreconditionerDiagScaling
-    throw(ArgumentError("unknown preconditioner $(repr(p)); use :diagonal or :diagscaling"))
+    throw(ArgumentError("unknown preconditioner :$(p); use :diagonal or :diagscaling"))
 end
 
 for (T, suff) in _RAW_SUFFIX
@@ -2662,14 +2676,14 @@ function solve(A::AASparseMatrix{T}, b::StridedVecOrMat{T};
     elseif method === :gmres
         variantcode = variant === :dqgmres ? 0 : variant === :gmres ? 1 :
                       variant === :fgmres ? 2 :
-                      throw(ArgumentError("unknown GMRES variant $(repr(variant))"))
+                      throw(ArgumentError("unknown GMRES variant :$(variant)"))
         meth = _iter_method(Val(:gmres),
             SparseGMRESOptions(; variant = variantcode, nvec, maxIterations = maxiter, atol, rtol))
     elseif method === :lsmr
         meth = _iter_method(Val(:lsmr),
             SparseLSMROptions(; lambda, nvec, maxIterations = maxiter, atol, rtol))
     else
-        throw(ArgumentError("unknown method $(repr(method)); use :direct, :cg, :gmres, or :lsmr"))
+        throw(ArgumentError("unknown method :$(method); use :direct, :cg, :gmres, or :lsmr"))
     end
     nrhs = b isa AbstractVector ? 1 : size(b, 2)
     B = reshape(b, m, nrhs)
@@ -3177,8 +3191,9 @@ const _FACTOR_KINDS = Dict{Symbol,SparseFactorization_t}(
 )
 _factor_kind(k::SparseFactorization_t) = k
 _factor_kind(k::Symbol) = get(_FACTOR_KINDS, k) do
-    throw(ArgumentError("unknown factorization $(repr(k)); use one of " *
-        join(repr.(sort!(collect(keys(_FACTOR_KINDS)))), ", ") * ", or a SparseFactorization_t"))
+    throw(ArgumentError("unknown factorization :$k; use one of " *
+        join((":" * String(s) for s in sort!(collect(keys(_FACTOR_KINDS)))), ", ") *
+        ", or a SparseFactorization_t"))
 end
 
 """

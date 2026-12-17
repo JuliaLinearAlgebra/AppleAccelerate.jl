@@ -16,19 +16,13 @@ function forward_accelerate(interface::Symbol;
                             new_lapack::Bool = interface == :ilp64,
                             clear::Bool = false,
                             verbose::Bool = false)
-    kwargs = Dict{Symbol,String}()
     if new_lapack
-        if interface == :ilp64
-            kwargs[:suffix_hint] = "\x1a\$NEWLAPACK\$ILP64"
-        else
-            kwargs[:suffix_hint] = "\x1a\$NEWLAPACK"
-        end
+        suffix_hint = interface == :ilp64 ? "\x1a\$NEWLAPACK\$ILP64" : "\x1a\$NEWLAPACK"
+        return BLAS.lbt_forward(libacc; clear, verbose, suffix_hint)
     else
-        if interface == :ilp64
-            throw(ArgumentError("ILP64 accelerate requires new_lapack"))
-        end
+        interface == :ilp64 && throw(ArgumentError("ILP64 accelerate requires new_lapack"))
+        return BLAS.lbt_forward(libacc; clear, verbose)
     end
-    BLAS.lbt_forward(libacc; clear, verbose, kwargs...)
 end
 
 """
@@ -161,9 +155,13 @@ function get_num_threads()::LinearAlgebra.BlasInt
     elseif retval == BLAS_THREADING_MULTI_THREADED
         return ccall((:APPLE_NTHREADS, libacc), LinearAlgebra.BlasInt, ())
     else
-        error("AppleAccelerate: BLASGetThreading returned unexpected value: $(retval)")
+        error("AppleAccelerate: BLASGetThreading returned unexpected value: $(Integer(retval))")
     end
 end
+
+# Whether this process builds an image with `juliac --trim`. Generated, so that it is a
+# constant where it is compiled: `false` in a Julia session, `true` in such a build.
+@generated _trimming() = @static(hasfield(Base.JLOptions, :trim) ? (Base.JLOptions().trim != 0) : false)
 
 function __init__()
     @static !Sys.isapple() && return
